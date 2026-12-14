@@ -1,8 +1,48 @@
 
+"""Telegram notification worker for TTRSS label-matched events.
+
+The server exposes two background threads started by ``start_background_workers``:
+
+* ``bot_loop``  — polls Telegram ``getUpdates`` and handles chat commands
+* ``worker_loop`` — drains the ``event_queue`` and delivers notifications
+
+Event processing flow
+--------------------
+
+1. TTRSS RSS-plugin publishes events into ``event_queue`` (status:
+   ``pending``).
+2. ``process_one_event`` claims the oldest ``pending`` event with
+   ``FOR UPDATE SKIP LOCKED``. For each matching subscriber a row is
+   inserted into ``deliveries`` (status: ``pending``) keyed by
+   ``(subscriber_id, owner_uid, article_key)`` — duplicates are skipped
+   via ``ON CONFLICT DO NOTHING``.
+3. The event row is moved to ``processed`` status.
+
+Delivery flow
+-------------
+
+1. ``deliver_one`` claims the oldest ``pending`` delivery whose
+   ``next_attempt_at`` has elapsed.
+2. The payload is formatted via ``format_notification`` and sent to the
+   subscriber's chat. If the article carries an ``imgs`` array, a
+   ``sendMediaGroup`` call bundles the photos (max 10) with the text as
+   caption on the first image; otherwise a plain ``sendMessage`` is used.
+3. Success → delivery status: ``sent``, ``sent_at`` set, ``last_error``
+   cleared.
+4. Failure → ``attempts`` incremented, ``next_attempt_at`` pushed back
+   60 seconds, ``last_error`` recorded. The row stays ``pending`` and
+   will be retried on the next pass.
+
+Delivery statuses: ``pending`` → ``sent`` (terminal) or ``pending`` →
+``pending`` (retried after backoff) on failure.
+"""
+
 import json
 import logging
 import os
+import socket
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,7 +62,11 @@ OWNER_UID = int(os.getenv("TTRSS_OWNER_UID", "1"))
 BOT_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 
-def telegram(method, data):
+TG_RETRY_DELAY = 2  # seconds between retries
+TG_MAX_RETRIES = 3
+
+
+def telegram(method, data, retry_count=0):
     request = urllib.request.Request(
         f"{BOT_API}/{method}",
         data=json.dumps(data).encode("utf-8"),
@@ -30,8 +74,23 @@ def telegram(method, data):
         method="POST",
     )
 
-    with urllib.request.urlopen(request, timeout=35) as response:
-        result = json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(request, timeout=35) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        log.error("Telegram %s returned HTTP %d: %s", method, e.code, body[:500])
+        # Body is consumed above, so surface it in the raised error for callers.
+        raise RuntimeError(f"Telegram {method} HTTP {e.code}: {body[:500]}") from e
+    except (urllib.error.URLError, socket.error, ConnectionResetError, OSError) as e:
+        if retry_count < TG_MAX_RETRIES:
+            log.warning("Telegram %s network error (attempt %d/%d): %s",
+                        method, retry_count + 1, TG_MAX_RETRIES, e)
+            time.sleep(TG_RETRY_DELAY)
+            return telegram(method, data, retry_count + 1)
+        log.error("Telegram %s failed after %d attempts: %s",
+                  method, TG_MAX_RETRIES, e)
+        raise
 
     if not result.get("ok"):
         raise RuntimeError(result.get("description", "Telegram API error"))
@@ -45,6 +104,88 @@ def send_message(chat_id, text):
         "text": text[:4096],
         "disable_web_page_preview": False,
     })
+
+
+def fetch_image(url, timeout=35):
+    req = urllib.request.Request(url)
+    req.add_header("User-Agent", "Mozilla/5.0 (compatible; Telegram-Bot)")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def send_media_group(chat_id, photo_urls, caption=""):
+    try:
+        media = [{"type": "photo", "media": url} for url in photo_urls[:10]]
+        if caption:
+            media[0]["caption"] = caption[:1024]
+        return telegram("sendMediaGroup", {
+            "chat_id": chat_id,
+            "media": json.dumps(media),
+        })
+    except RuntimeError as exc:
+        if "WEBPAGE_CURL_FAILED" not in str(exc):
+            raise
+
+        # Telegram could not fetch the images itself. Fall back to
+        # downloading them here and uploading as multipart files so
+        # Telegram does not need outbound access to the image host.
+        log.warning("sendMediaGroup by URL failed with WEBPAGE_CURL_FAILED, "
+                    "falling back to upload for %d photos", len(photo_urls))
+        return send_media_group_upload(chat_id, photo_urls, caption)
+
+
+def send_media_group_upload(chat_id, photo_urls, caption=""):
+    boundary = uuid.uuid4().hex
+    parts = []
+
+    media = []
+    for i, url in enumerate(photo_urls[:10]):
+        field = f"file{i}"
+        data = fetch_image(url)
+        media.append({"type": "photo", "media": f"attach://{field}"})
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field}"; filename="photo{i}.jpg"\r\n'
+            f"Content-Type: image/jpeg\r\n\r\n".encode() + data + b"\r\n"
+        )
+
+    if caption:
+        media[0]["caption"] = caption[:1024]
+
+    media_field = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
+        + str(chat_id) + "\r\n"
+    )
+    parts.insert(0, media_field.encode())
+
+    media_field = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="media"\r\n\r\n'
+        + json.dumps(media) + "\r\n"
+    )
+    parts.insert(1, media_field.encode())
+    parts.append(f"--{boundary}--\r\n".encode())
+
+    body = b"".join(parts)
+    req = urllib.request.Request(
+        f"{BOT_API}/sendMediaGroup",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        log.error("sendMediaGroup (upload) returned HTTP %d: %s", e.code, body[:500])
+        raise
+
+    if not result.get("ok"):
+        raise RuntimeError(result.get("description", "Telegram API error"))
+
+    return result["result"]
 
 
 def initialize_bot_schema():
@@ -200,7 +341,7 @@ def handle_message(message):
         send_message(chat_id, response)
         return
 
-    if command == "/subscriptions":
+    if command == "/subscriptions" or command == "/me":
         with psycopg.connect(DATABASE_URL) as conn:
             rows = conn.execute("""
                 SELECT label
@@ -217,7 +358,15 @@ def handle_message(message):
         return
 
     if command == "/test":
-        send_message(chat_id, "Test message: Telegram delivery is working.")
+        sample_images = [
+            "https://picsum.photos/seed/telegram-alerts-1/800",
+            "https://picsum.photos/seed/telegram-alerts-2/800",
+        ]
+        send_media_group(
+            chat_id,
+            sample_images,
+            caption="Test message: Telegram delivery is working.\nhttps://example.com/item",
+        )
         return
 
     send_message(chat_id, "Unknown command. Send /start to see the commands.")
@@ -339,8 +488,9 @@ def format_notification(payload, labels):
     # Remove HTML tags if any remain.
     description = re.sub(r"<[^>]*>", " ", description)
 
-    # Normalize whitespace and remove encoded line breaks.
-    description = " ".join(description.split())[:500]
+    # Normalize whitespace but preserve newlines.
+    description = re.sub(r"[ \t]+", " ", description)
+    description = re.sub(r"\n{3,}", "\n\n", description)[:500]
 
     link = (article.get("link") or "").strip()
 
@@ -385,10 +535,12 @@ def deliver_one():
         delivery_id, chat_id, labels, payload = row
 
     try:
-        send_message(
-            chat_id,
-            format_notification(payload, labels),
-        )
+        text = format_notification(payload, labels)
+        imgs = payload.get("article", {}).get("imgs") or []
+        if imgs:
+            send_media_group(chat_id, imgs, caption=text)
+        else:
+            send_message(chat_id, text)
 
         with psycopg.connect(DATABASE_URL) as conn:
             conn.execute("""
@@ -418,13 +570,22 @@ def deliver_one():
 
 def worker_loop():
     log.info("Notification worker started.")
+    last_sent = 0.0
 
     while True:
         try:
             worked = process_one_event()
             worked = deliver_one() or worked
 
-            if not worked:
+            if worked:
+                # "In a single chat, avoid sending more than one message per second.
+                # We may allow short bursts that go over this limit, but eventually
+                # you'll begin receiving 429 errors." — Telegram Bot FAQ
+                elapsed = time.monotonic() - last_sent
+                if elapsed < 1.0:
+                    time.sleep(1.0 - elapsed)
+                last_sent = time.monotonic()
+            else:
                 time.sleep(2)
 
         except Exception:

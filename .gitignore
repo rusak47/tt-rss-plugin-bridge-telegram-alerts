@@ -1,3 +1,4 @@
 .env
 event-token
 app/__pycache__
+tests/__pycache__
