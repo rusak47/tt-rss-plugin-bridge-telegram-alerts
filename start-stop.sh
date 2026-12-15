@@ -41,13 +41,39 @@ stop() {
 }
 
 eventslog() {
-    ## -t for pagination.
-    docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin \
-        -c "SELECT id, event_type, owner_uid, feed_id, article_key, status, created_at FROM event_queue ORDER BY id DESC;"
+    local status="${1:-}"
+    local limit="${2:-}"
+    # Build the query with WHERE clause
+    local query="SELECT id, event_type, payload->'labels' as labels, owner_uid, feed_id, article_key, status, created_at FROM event_queue"
+
+    # If status not provided, show possible values (static - known from schema)
+    if [[ -z "$status" ]]; then
+        echo "Possible status values:"
+        echo "  processed "
+        echo "  ???"
+        echo ""
+        echo "Usage: $0 eventslog <status> [limit: when not provided, pagination is enabled]"
+        echo "Examples: $0 eventslog processed"
+        echo "          $0 eventslog processed 20"
+        return 0
+    elif [[ "${status}" != "any" ]]; then
+        # Build the query with WHERE clause
+        query="${query} WHERE status = '${status}'"
+    fi
+
+    if [[ -n "$limit" ]]; then
+        query="${query} ORDER BY id DESC LIMIT ${limit};"
+    else
+        query="${query} ORDER BY id DESC;"
+    fi
+
+    docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin -c "$query"
 }
 deliverlog() {
     local status="${1:-}"
     local limit="${2:-}"
+    # Build the query with WHERE clause
+    local query="SELECT id, article_key, labels, status, attempts, next_attempt_at, last_error FROM deliveries"
 
     # If status not provided, show possible values (static - known from schema)
     if [[ -z "$status" ]]; then
@@ -55,14 +81,15 @@ deliverlog() {
         echo "  pending  - awaiting delivery (or retry)"
         echo "  sent     - delivered successfully (terminal)"
         echo ""
-        echo "Usage: $0 deliverlog <status> [limit]"
+        echo "Usage: $0 deliverlog <status> [limit: when not provided, pagination is enabled]"
         echo "Examples: $0 deliverlog pending"
         echo "          $0 deliverlog sent 20"
         return 0
+    elif [[ "${status}" != "any" ]]; then
+        # Build the query with WHERE clause
+        query="${query} WHERE status = '${status}'"
     fi
 
-    # Build the query with WHERE clause
-    local query="SELECT id, article_key, labels, status, attempts, next_attempt_at, last_error FROM deliveries WHERE status = '${status}'"
     if [[ -n "$limit" ]]; then
         query="${query} ORDER BY id DESC LIMIT ${limit};"
     else
@@ -84,7 +111,7 @@ run_tests() {
 case "${1:-}" in
     start) start ;;
     stop) stop ;;
-    eventslog) eventslog ;;
+    eventslog) eventslog "${2:-}" "${3:-}" ;;
     deliverlog) deliverlog "${2:-}" "${3:-}" ;;
     tests) run_tests ;;
     restart)

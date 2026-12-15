@@ -261,7 +261,9 @@ def handle_message(message):
             "Commands:\n"
             "/labels - available labels\n"
             "/subscribe LABEL - subscribe to a label\n"
+            "/subscribe all - subscribe to all labels\n"
             "/unsubscribe LABEL - unsubscribe from a label\n"
+            "/unsubscribe all - unsubscribe from all labels\n"
             "/subscriptions - show your subscriptions\n"
             "/test - send a test message",
         )
@@ -295,8 +297,47 @@ def handle_message(message):
         return
 
     if command in ("/subscribe", "/unsubscribe"):
+        if argument.lower() == "all":
+            if command == "/subscribe":
+                with psycopg.connect(DATABASE_URL) as conn:
+                    rows = conn.execute("""
+                        SELECT DISTINCT l.label
+                        FROM event_queue e
+                        CROSS JOIN LATERAL
+                            jsonb_array_elements_text(e.payload->'labels') AS l(label)
+                        WHERE e.owner_uid = %s
+                    """, (OWNER_UID,)).fetchall()
+                    labels = [row[0] for row in rows]
+                    for lbl in labels:
+                        conn.execute("""
+                            INSERT INTO subscriptions (subscriber_id, owner_uid, label)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT DO NOTHING
+                        """, (subscriber_id, OWNER_UID, lbl))
+
+                send_message(
+                    chat_id,
+                    f"Subscribed to all {len(labels)} labels:\n"
+                    + "\n".join(labels) if labels
+                    else "No labels available from TTRSS yet.",
+                )
+            else:
+                with psycopg.connect(DATABASE_URL) as conn:
+                    result = conn.execute("""
+                        DELETE FROM subscriptions
+                        WHERE subscriber_id = %s AND owner_uid = %s
+                    """, (subscriber_id, OWNER_UID))
+                    count = result.rowcount
+
+                send_message(
+                    chat_id,
+                    f"Unsubscribed from all {count} labels."
+                    if count else "You weren't subscribed to any labels.",
+                )
+            return
+
         if not argument:
-            send_message(chat_id, f"Usage: {command} LABEL")
+            send_message(chat_id, f"Usage: {command} LABEL or {command} all")
             return
 
         with psycopg.connect(DATABASE_URL) as conn:

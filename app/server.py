@@ -1,11 +1,15 @@
 import hmac
 import json
+import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from bot_worker import start_background_workers
 
 import psycopg
 from psycopg.types.json import Jsonb
+
+
+log = logging.getLogger("telegram-alerts")
 
 
 HOST = "0.0.0.0"
@@ -65,7 +69,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 def initialize_database():
     with psycopg.connect(DATABASE_URL) as conn:
         conn.execute(SCHEMA)
-    print("Database schema is ready.", flush=True)
+    log.info("Database schema is ready.")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -165,21 +169,28 @@ class Handler(BaseHTTPRequestHandler):
                     ),
                 ).fetchone()
 
+            log.info("Event stored: id=%s labels=%s", row[0], clean_labels)
             self.respond(202, {"accepted": True, "event_id": row[0]})
 
         except (KeyError, TypeError, ValueError) as exc:
             self.respond(400, {"error": str(exc)})
         except Exception as exc:
-            print(f"Event storage failed: {exc}", flush=True)
+            log.exception("Event storage failed: %s", exc)
             self.respond(500, {"error": "event storage failed"})
 
     def log_message(self, fmt, *args):
-        print(f"{self.address_string()} - {fmt % args}", flush=True)
+        log.info("%s - %s", self.address_string(), fmt % args)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
     initialize_database()
     start_background_workers()
 
-    print(f"Event receiver listening on port {PORT}.", flush=True)
+    log.info("Event receiver listening on port %s.", PORT)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
