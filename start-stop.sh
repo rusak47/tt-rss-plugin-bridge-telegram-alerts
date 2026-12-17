@@ -1,135 +1,227 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONTAINER="telegram-alerts"
-IMAGE="telegram-alerts:local"
-NETWORK="ttrss-network"
-
 cd "$(dirname "$0")"
 
-start() {
-    if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; then
-        if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER")" = "true" ]; then
-            echo "$CONTAINER is already running."
-        else
-            docker start "$CONTAINER"
-            echo "$CONTAINER started."
-        fi
-    else
-        run_tests
-        docker build -t "$IMAGE" .
+APP_DIR="app"
+ENV_FILE="$PWD/.env"
+PID_FILE="$PWD/.ta.pid"
+LOG_DIR="$PWD/.logs"
+LOG_FILE="$LOG_DIR/server.log"
+PYTHON="python3"
 
-        docker run -d \
-            --name "$CONTAINER" \
-            --restart unless-stopped \
-            --network "$NETWORK" \
-            --env-file "$PWD/.env" \
-            -v "$PWD/app:/app/app" \
-            "$IMAGE"
-
-        echo "$CONTAINER created and started."
+load_env() {
+    if [ ! -f "$ENV_FILE" ]; then
+        echo "Missing $ENV_FILE" >&2
+        echo "Expected: DATABASE_URL, EVENT_TOKEN, TELEGRAM_BOT_TOKEN" >&2
+        exit 1
     fi
+    set -a
+    source "$ENV_FILE"
+    set +a
+}
+
+is_running() {
+    [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
+}
+
+start() {
+    if is_running; then
+        echo "Already running (pid $(cat "$PID_FILE"))."
+        return 0
+    fi
+
+    load_env
+
+    if ! "$PYTHON" -c "import db" 2>/dev/null; then
+        if [ "${DATABASE_URL%%:*}" = "mariadb" ] || [ "${DATABASE_URL%%:*}" = "mysql" ]; then
+            "$PYTHON" -c "import pymysql" 2>/dev/null || {
+                echo "Installing pymysql..."
+                "$PYTHON" -m pip install --user pymysql
+            }
+        else
+            "$PYTHON" -c "import psycopg" 2>/dev/null || {
+                echo "Installing psycopg..."
+                "$PYTHON" -m pip install --user "psycopg[binary]"
+            }
+        fi
+    fi
+
+    mkdir -p "$LOG_DIR"
+    "$PYTHON" -u "$APP_DIR/server.py" >>"$LOG_FILE" 2>&1 &
+    local pid=$!
+    echo "$pid" >"$PID_FILE"
+
+    for _ in $(seq 1 30); do
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "Started (pid ${pid}). Logs: ${LOG_FILE}"
+            return 0
+        fi
+        sleep 1
+    done
+
+    echo "Failed to start. Check ${LOG_FILE}" >&2
+    tail -20 "$LOG_FILE" >&2
+    rm -f "$PID_FILE"
+    return 1
 }
 
 stop() {
-    if docker ps -q --filter "name=^/${CONTAINER}$" | grep -q .; then
-        docker stop "$CONTAINER"
-        echo "$CONTAINER stopped."
+    if is_running; then
+        local pid
+        pid="$(cat "$PID_FILE")"
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 1 10); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        kill -9 "$pid" 2>/dev/null || true
+        rm -f "$PID_FILE"
+        echo "Stopped (pid ${pid})."
     else
-        echo "$CONTAINER is not running."
+        echo "Not running."
+    fi
+}
+
+restart() {
+    stop
+    start
+}
+
+status() {
+    if is_running; then
+        echo "Running (pid $(cat "$PID_FILE"))."
+    else
+        echo "Not running."
+    fi
+}
+
+tail_log() {
+    local lines="${1:-50}"
+    if [ -f "$LOG_FILE" ]; then
+        tail -n "$lines" "$LOG_FILE"
+    else
+        echo "No log file yet ($LOG_FILE)."
+    fi
+}
+
+urldecode() {
+    local s="$1" out="" c hex i=0
+    while [ $i -lt ${#s} ]; do
+        c="${s:$i:1}"
+        if [ "$c" = "%" ] && [ $((i+2)) -lt ${#s} ]; then
+            hex="${s:$((i+1)):2}"
+            if [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]]; then
+                printf -v c "\\x$hex"
+                out+="$c"
+                i=$((i+3))
+                continue
+            fi
+        fi
+        out+="$c"
+        i=$((i+1))
+    done
+    printf '%s' "$out"
+}
+
+_run_query() {
+    local query="$1"
+    local scheme="${DATABASE_URL%%:*}"
+    local rest="${DATABASE_URL#*://}"
+    local authority="${rest%%/*}"
+    local pathpart="${rest#*/}"
+    local userinfo="${authority%@*}"
+    local hostport="${authority##*@}"
+    local user="${userinfo%%:*}"
+    local pass="${userinfo#*:}"
+    local host="${hostport%%:*}"
+    local port="3306"
+    [[ "$hostport" == *:* ]] && port="${hostport##*:}"
+    local dbname="$pathpart"
+    pass="$(urldecode "$pass")"
+    if [[ "$scheme" == "postgres" || "$scheme" == "postgresql" ]]; then
+        if ! command -v psql >/dev/null 2>&1; then
+            echo "psql not found." >&2
+            exit 1
+        fi
+        psql "postgresql://${user}:${pass}@${host}:${port}/${dbname}" -c "$query"
+    elif [[ "$scheme" == "mysql" || "$scheme" == "mariadb" ]]; then
+        if ! command -v mariadb >/dev/null 2>&1 && ! command -v mysql >/dev/null 2>&1; then
+            echo "Neither mariadb nor mysql client found." >&2
+            exit 1
+        fi
+        cli="mysql"
+        command -v mariadb >/dev/null 2>&1 && cli="mariadb"
+        "$cli" -h "$host" -P "$port" -u "$user" -p"$pass" "$dbname" -e "$query"
+    else
+        echo "Unsupported DATABASE_URL scheme: $scheme" >&2
+        exit 1
     fi
 }
 
 eventslog() {
     local status="${1:-}"
     local limit="${2:-}"
-    # Build the query with WHERE clause
-    local query="SELECT id, event_type, payload->'labels' as labels, owner_uid, feed_id, article_key, status, created_at FROM event_queue"
-
-    # If status not provided, show possible values (static - known from schema)
-    if [[ -z "$status" ]]; then
-        echo "Possible status values:"
-        echo "  processed "
-        echo "  ???"
-        echo ""
-        echo "Usage: $0 eventslog <status> [limit: when not provided, pagination is enabled]"
-        echo "Examples: $0 eventslog processed"
-        echo "          $0 eventslog processed 20"
-        return 0
-    elif [[ "${status}" != "any" ]]; then
-        # Build the query with WHERE clause
-        query="${query} WHERE status = '${status}'"
-    fi
-
-    if [[ -n "$limit" ]]; then
-        query="${query} ORDER BY id DESC LIMIT ${limit};"
+    load_env
+    local json_labels
+    if [[ "$DATABASE_URL" == postgres* ]]; then
+        json_labels="payload->'labels' as labels"
     else
-        query="${query} ORDER BY id DESC;"
+        json_labels="JSON_EXTRACT(payload, '$.labels') as labels"
     fi
-
-    docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin -c "$query"
+    local query="SELECT id, event_type, $json_labels, owner_uid, feed_id, article_key, status, created_at FROM event_queue ORDER BY id DESC"
+    if [[ -n "$status" && "$status" != "any" ]]; then
+        query="SELECT id, event_type, $json_labels, owner_uid, feed_id, article_key, status, created_at FROM event_queue WHERE status = '${status}' ORDER BY id DESC"
+    fi
+    if [[ -n "$limit" ]]; then
+        query="${query} LIMIT ${limit};"
+    else
+        query="${query};"
+    fi
+    _run_query "$query"
 }
+
 deliverlog() {
     local status="${1:-}"
     local limit="${2:-}"
-    # Build the query with WHERE clause
-    local query="SELECT id, article_key, labels, status, attempts, next_attempt_at, last_error FROM deliveries"
-
-    # If status not provided, show possible values (static - known from schema)
-    if [[ -z "$status" ]]; then
-        echo "Possible status values:"
-        echo "  pending  - awaiting delivery (or retry)"
-        echo "  sent     - delivered successfully (terminal)"
-        echo ""
-        echo "Usage: $0 deliverlog <status> [limit: when not provided, pagination is enabled]"
-        echo "Examples: $0 deliverlog pending"
-        echo "          $0 deliverlog sent 20"
-        return 0
-    elif [[ "${status}" != "any" ]]; then
-        # Build the query with WHERE clause
-        query="${query} WHERE status = '${status}'"
+    load_env
+    local query="SELECT id, article_key, labels, status, attempts, next_attempt_at, last_error FROM deliveries ORDER BY id DESC"
+    if [[ -n "$status" && "$status" != "any" ]]; then
+        query="SELECT id, article_key, labels, status, attempts, next_attempt_at, last_error FROM deliveries WHERE status = '${status}' ORDER BY id DESC"
     fi
-
     if [[ -n "$limit" ]]; then
-        query="${query} ORDER BY id DESC LIMIT ${limit};"
+        query="${query} LIMIT ${limit};"
     else
-        query="${query} ORDER BY id DESC;"
+        query="${query};"
     fi
-
-    docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin -c "$query"
+    _run_query "$query"
 }
-run_tests() {
-    docker run --rm \
-        -e DATABASE_URL=postgresql://test/test \
-        -e TELEGRAM_BOT_TOKEN=test \
-        -v "$PWD/app:/app/app" \
-        -v "$PWD/tests:/app/tests" \
-        -w /app \
-        python:3.12-slim bash -c "pip install psycopg[binary]==3.2.9 pytest -q 2>/dev/null && python -m pytest tests/test_bot_worker.py -v"
+
+securitylog() {
+    load_env
+    local query="SELECT ip, failed_attempts, blocked_until FROM blocked_ips ORDER BY failed_attempts DESC, ip;"
+    _run_query "$query"
 }
 
 case "${1:-}" in
     start) start ;;
     stop) stop ;;
+    restart) restart ;;
+    status) status ;;
+    log) tail_log "${2:-50}" ;;
     eventslog) eventslog "${2:-}" "${3:-}" ;;
     deliverlog) deliverlog "${2:-}" "${3:-}" ;;
-    tests) run_tests ;;
-    restart)
-        stop
-        start
-        ;;
-    build)
-        run_tests
-        docker build -t "$IMAGE" .
-        ;;
-    *) 
-        echo "Usage: $0 {start|stop|restart|build|tests|eventslog|deliverlog}"
-        echo "  deliverlog [status] [limit]  - show deliveries filtered by status"
-        echo "    Without args: lists possible status values"
-        echo "    Examples:"
-        echo "      $0 deliverlog sent"
-        echo "      $0 deliverlog failed 10"
+    securitylog) securitylog ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status|log|eventslog|deliverlog|securitylog}"
+        echo "  start    - start app/server.py via Python (reads .env)"
+        echo "  stop     - stop the running process"
+        echo "  restart  - stop then start"
+        echo "  status   - show running state / pid"
+        echo "  log [n]  - tail the server log (default 50 lines)"
+        echo "  eventslog [status] [limit] - event queue (calls psql or mariadb based on DATABASE_URL)"
+        echo "  deliverlog [status] [limit] - deliveries (calls psql or mariadb based on DATABASE_URL)"
+        echo "  securitylog - query blocked_ips table (calls psql or mariadb based on DATABASE_URL)"
         exit 1
         ;;
 esac
-
