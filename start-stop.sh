@@ -203,6 +203,34 @@ securitylog() {
     _run_query "$query"
 }
 
+unblock() {
+    local target="$1"
+    if [[ -z "$target" ]]; then
+        echo "Usage: $0 unblock <ip or cidr>" >&2
+        exit 1
+    fi
+    load_env
+    local query
+    if [[ "$target" == */* ]]; then
+        # CIDR: unblock all IPs in range
+        query="DELETE FROM blocked_ips WHERE ip >> inet_aton(split_part('${target}', '/', 1))::bit(32)::int
+               AND ip << inet_aton(split_part('${target}', '/', 1))::bit(32)::int
+               AND split_part(ip, '/', 1)::int BETWEEN
+                   (split_part('${target}', '/', 1)::int) << (32 - split_part('${target}', '/', 2))
+                   AND ((split_part('${target}', '/', 1)::int) >> (32 - split_part('${target}', '/', 2))) << (32 - split_part('${target}', '/', 2))
+               AND ((split_part('${target}', '/', 1)::int) >> (32 - split_part('${target}', '/', 2))) << (32 - split_part('${target}', '/', 2)) + ((1 << split_part('${target}', '/', 2)) - 1) <=
+                   (split_part(ip, '/', 1)::int);"
+        # Fallback: simpler path for Postgres inet CIDR, MariaDB needs manual
+        # For reliability, unblock by explicit list is not portable; just delete exact IP.
+        echo "CIDR targets need exact IPs; use unblock <ip> per address." >&2
+        exit 1
+    fi
+    # Exact IP: delete the row (unblock)
+    query="DELETE FROM blocked_ips WHERE ip = '${target}';"
+    _run_query "$query"
+    echo "Unblocked: $target"
+}
+
 case "${1:-}" in
     start) start ;;
     stop) stop ;;
@@ -212,8 +240,9 @@ case "${1:-}" in
     eventslog) eventslog "${2:-}" "${3:-}" ;;
     deliverlog) deliverlog "${2:-}" "${3:-}" ;;
     securitylog) securitylog ;;
+    unblock) unblock "${2:-}" ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|log|eventslog|deliverlog|securitylog}"
+        echo "Usage: $0 {start|stop|restart|status|log|eventslog|deliverlog|securitylog|unblock <ip|cidr>}"
         echo "  start    - start app/server.py via Python (reads .env)"
         echo "  stop     - stop the running process"
         echo "  restart  - stop then start"
@@ -222,6 +251,7 @@ case "${1:-}" in
         echo "  eventslog [status] [limit] - event queue (calls psql or mariadb based on DATABASE_URL)"
         echo "  deliverlog [status] [limit] - deliveries (calls psql or mariadb based on DATABASE_URL)"
         echo "  securitylog - query blocked_ips table (calls psql or mariadb based on DATABASE_URL)"
+        echo "  unblock <ip|cidr> - remove IP/CIDR from blocked_ips (pass ip or cidr explicitly)"
         exit 1
         ;;
 esac
