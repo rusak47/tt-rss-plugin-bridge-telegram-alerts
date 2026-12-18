@@ -66,9 +66,9 @@ TG_MAX_RETRIES = 3
 
 
 def get_distinct_labels(conn, owner_uid):
-    """Fetch distinct labels from cached_labels table."""
+    """Fetch distinct label captions from cached_labels table."""
     return conn.execute(
-        "SELECT label FROM cached_labels WHERE owner_uid = %s ORDER BY label",
+        "SELECT caption FROM cached_labels WHERE owner_uid = %s ORDER BY caption",
         (owner_uid,),
     ).fetchall()
 
@@ -486,16 +486,16 @@ def process_one_event():
             if conn._driver == 'postgres':
                 conn.execute(
                     """
-                    INSERT INTO cached_labels (owner_uid, label)
+                    INSERT INTO cached_labels (owner_uid, caption)
                     VALUES (%s, %s)
-                    ON CONFLICT (owner_uid, label) DO NOTHING
+                    ON CONFLICT (owner_uid, caption) DO NOTHING
                     """,
                     (owner_uid, label),
                 )
             else:
                 conn.execute(
                     """
-                    INSERT IGNORE INTO cached_labels (owner_uid, label)
+                    INSERT IGNORE INTO cached_labels (owner_uid, caption)
                     VALUES (%s, %s)
                     """,
                     (owner_uid, label),

@@ -405,16 +405,29 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {"error": "available_labels must be an array"})
             return
         owner_uid = int(payload["owner_uid"])
-        clean_labels = [str(l).strip() for l in available_labels if str(l).strip()]
         try:
+            import re
             with dbmod.connect(DATABASE_URL) as conn:
                 conn.execute("DELETE FROM cached_labels WHERE owner_uid = %s", (owner_uid,))
-                for label in clean_labels:
-                    conn.execute(
-                        "INSERT INTO cached_labels (owner_uid, label) VALUES (%s, %s)",
-                        (owner_uid, label),
-                    )
-            log.info("labels_sync: owner_uid=%s, labels=%s", owner_uid, clean_labels)
+                for item in available_labels:
+                    item = str(item).strip()
+                    if not item:
+                        continue
+                    label_id = re.search(r"'id':\s*(\d+)", item)
+                    caption = re.search(r"'caption':\s*'([^']*)'", item)
+                    fg_color = re.search(r"'fg_color':\s*'([^']*)'", item)
+                    bg_color = re.search(r"'bg_color':\s*'([^']*)'", item)
+                    if label_id and caption:
+                        conn.execute(
+                            """
+                            INSERT INTO cached_labels (owner_uid, label_id, caption, fg_color, bg_color)
+                            VALUES (%s, %s, %s, %s, %s)
+                            """,
+                            (owner_uid, int(label_id.group(1)), caption.group(1),
+                             fg_color.group(1) if fg_color else '',
+                             bg_color.group(1) if bg_color else ''),
+                        )
+            log.info("labels_sync: owner_uid=%s, labels=%d", owner_uid, len(available_labels))
             self.respond(202, {"accepted": True})
         except Exception as exc:
             log.exception("labels_sync failed: %s", exc)

@@ -8,8 +8,11 @@ SCHEMA_POSTGRES = [
     """
     CREATE TABLE IF NOT EXISTS cached_labels (
         owner_uid INTEGER NOT NULL,
-        label TEXT NOT NULL,
-        PRIMARY KEY (owner_uid, label)
+        caption TEXT NOT NULL,
+        label_id INTEGER,
+        fg_color TEXT NOT NULL DEFAULT '',
+        bg_color TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (owner_uid, caption)
     )
     """,
     """
@@ -75,8 +78,11 @@ SCHEMA_MYSQL = [
     """
     CREATE TABLE IF NOT EXISTS cached_labels (
         owner_uid INT NOT NULL,
-        label VARCHAR(255) NOT NULL,
-        PRIMARY KEY (owner_uid, label)
+        caption VARCHAR(255) NOT NULL,
+        label_id INT NULL,
+        fg_color VARCHAR(15) NOT NULL DEFAULT '',
+        bg_color VARCHAR(15) NOT NULL DEFAULT '',
+        PRIMARY KEY (owner_uid, caption)
     )
     """,
     """
