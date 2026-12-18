@@ -1,12 +1,20 @@
 import hmac
+import ipaddress
 import json
 import logging
 import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from bot_worker import start_background_workers
+import socketserver
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
-import psycopg
-from psycopg.types.json import Jsonb
+import db as dbmod
+import schema as schemamod
+
+try:
+    import psycopg  # noqa: F401  (bot_worker fallback shim)
+except ImportError:
+    import pgshim  # noqa: F401  (psycopg2 fallback: provides psycopg module)
+
+from bot_worker import start_background_workers
 
 
 log = logging.getLogger("telegram-alerts")
@@ -18,61 +26,154 @@ PORT = int(os.getenv("PORT", "8080"))
 DATABASE_URL = os.environ["DATABASE_URL"]
 EVENT_TOKEN = os.environ["EVENT_TOKEN"]
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS event_queue (
-    id BIGSERIAL PRIMARY KEY,
-    event_type TEXT NOT NULL,
-    owner_uid INTEGER NOT NULL,
-    feed_id INTEGER NOT NULL,
-    article_key TEXT NOT NULL,
-    payload JSONB NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    processed_at TIMESTAMPTZ
-);
+MAX_FAILED_AUTH = int(os.getenv("MAX_FAILED_AUTH", "1"))
+EVENT_ALLOWED_CIDRS = os.getenv("EVENT_ALLOWED_CIDRS", "")
+EVENT_PRIVATE_KEY = os.getenv("EVENT_PRIVATE_KEY", "")
 
-CREATE INDEX IF NOT EXISTS event_queue_pending_idx
-    ON event_queue (status, created_at);
 
-CREATE TABLE IF NOT EXISTS subscribers (
-    id BIGSERIAL PRIMARY KEY,
-    chat_id BIGINT UNIQUE NOT NULL,
-    username TEXT,
-    first_name TEXT,
-    active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+def _is_whitelisted(client_ip):
+    """Check if IP is in EVENT_ALLOWED_CIDRS."""
+    if not EVENT_ALLOWED_CIDRS:
+        return False
+    try:
+        ip = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    for cidr in EVENT_ALLOWED_CIDRS.split(","):
+        cidr = cidr.strip()
+        if not cidr:
+            continue
+        try:
+            if "/" not in cidr:
+                cidr = cidr + "/32"
+            if ip in ipaddress.ip_network(cidr):
+                return True
+        except ValueError:
+            continue
+    return False
 
-CREATE TABLE IF NOT EXISTS subscriptions (
-    subscriber_id BIGINT NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,
-    owner_uid INTEGER NOT NULL,
-    label TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (subscriber_id, owner_uid, label)
-);
 
-CREATE TABLE IF NOT EXISTS deliveries (
-    id BIGSERIAL PRIMARY KEY,
-    subscriber_id BIGINT NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,
-    owner_uid INTEGER NOT NULL,
-    article_key TEXT NOT NULL,
-    labels TEXT[] NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    sent_at TIMESTAMPTZ,
-    UNIQUE (subscriber_id, owner_uid, article_key)
-);
-"""
+def _block_ip_temp(conn, client_ip, seconds=3600):
+    """Temporary block with expiry."""
+    from datetime import datetime, timezone, timedelta
+    blocked_until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    if conn._driver == "postgres":
+        conn.execute(
+            """
+            INSERT INTO blocked_ips (ip, failed_attempts, blocked_until)
+            VALUES (%s, 0, %s)
+            ON CONFLICT (ip) DO UPDATE
+                SET blocked_until = EXCLUDED.blocked_until
+            """,
+            (client_ip, blocked_until),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO blocked_ips (ip, failed_attempts, blocked_until)
+            VALUES (%s, 0, %s)
+            ON DUPLICATE KEY UPDATE
+                blocked_until = VALUES(blocked_until)
+            """,
+            (client_ip, blocked_until),
+        )
+
+
+def _is_blocked(conn, client_ip):
+    """Row in blocked_ips = blocked.
+
+    blocked_until NULL = blocked forever.
+    blocked_until set = temporarily blocked until that time, then unblocked.
+    """
+    row = conn.execute(
+        "SELECT blocked_until FROM blocked_ips WHERE ip=%s",
+        (client_ip,),
+    ).fetchone()
+    if not row:
+        return False
+    blocked_until = row[0]
+    if blocked_until is None:
+        return True  # permanent
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    if blocked_until > now:
+        return True  # still within temporary block
+    # Temp block expired: remove row
+    conn.execute("DELETE FROM blocked_ips WHERE ip=%s", (client_ip,))
+    conn.commit()
+    return False
+    pass  # No-op: only permanent path-probing blocks. Auth failures don't create block rows.
+
+
+def _block_ip_permanent(conn, client_ip):
+    """Permanent block: row with blocked_until=NULL = forever."""
+    if conn._driver == "postgres":
+        conn.execute(
+            """
+            INSERT INTO blocked_ips (ip, failed_attempts, blocked_until)
+            VALUES (%s, 0, NULL)
+            ON CONFLICT (ip) DO UPDATE
+                SET blocked_until = NULL
+            """,
+            (client_ip,),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO blocked_ips (ip, failed_attempts, blocked_until)
+            VALUES (%s, 0, NULL)
+            ON DUPLICATE KEY UPDATE
+                blocked_until = NULL
+            """,
+            (client_ip,),
+        )
+
+
+def _reset_auth_failures(conn, client_ip):
+    if conn._driver == "postgres":
+        conn.execute(
+            """
+            INSERT INTO blocked_ips (ip, failed_attempts, blocked_until)
+            VALUES (%s, 0, NULL)
+            ON CONFLICT (ip) DO UPDATE
+                SET failed_attempts = 0,
+                    blocked_until = NULL
+            """,
+            (client_ip,),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO blocked_ips (ip, failed_attempts, blocked_until)
+            VALUES (%s, 0, NULL)
+            ON DUPLICATE KEY UPDATE
+                failed_attempts = 0,
+                blocked_until = NULL
+            """,
+            (client_ip,),
+        )
 
 
 def initialize_database():
-    with psycopg.connect(DATABASE_URL) as conn:
-        conn.execute(SCHEMA)
+    with dbmod.connect(DATABASE_URL) as conn:
+        stmts = schemamod.schema_for(conn._driver)[0]
+        for sql in stmts:
+            conn.execute(sql)
     log.info("Database schema is ready.")
 
 
 class Handler(BaseHTTPRequestHandler):
+    def send_error(self, code, message=None, explain=None):
+        client_ip = getattr(self, 'client_address', [None])[0]
+        if client_ip:
+            log.warning("Permanent block for %s (unsupported method %s)", client_ip, self.command)
+            try:
+                with dbmod.connect(DATABASE_URL) as conn:
+                    _block_ip_permanent(conn, client_ip)
+            except Exception as exc:
+                log.warning("Could not record permanent block: %s", exc)
+        self.respond(404, {"error": "not found"})
+
     def respond(self, status, body):
         data = json.dumps(body).encode("utf-8")
         self.send_response(status)
@@ -82,28 +183,123 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        client_ip = self.client_address[0]
+
         if self.path == "/health":
             try:
-                with psycopg.connect(DATABASE_URL) as conn:
+                conn = dbmod.connect(DATABASE_URL)
+                try:
                     conn.execute("SELECT 1")
+                finally:
+                    conn.close()
                 self.respond(200, {"status": "ok", "database": "ok"})
             except Exception:
                 self.respond(503, {"status": "error", "database": "unavailable"})
             return
 
+        # Any other GET path: check if already blocked; if so, just 404.
+        # Only block if not already blocked.
+        try:
+            with dbmod.connect(DATABASE_URL) as conn:
+                if _is_blocked(conn, client_ip):
+                    self.respond(404, {"error": "not found"})
+                    return
+                _block_ip_permanent(conn, client_ip)
+        except Exception as exc:
+            log.warning("Could not record permanent block: %s", exc)
         self.respond(404, {"error": "not found"})
 
-    def do_POST(self):
-        if self.path != "/events":
+    def _enforce_security(self):
+        client_ip = self.client_address[0]
+
+        # A. CIDR allowlist
+        if EVENT_ALLOWED_CIDRS:
+            try:
+                ip = ipaddress.ip_address(client_ip)
+            except ValueError:
+                self.respond(404, {"error": "not found"})
+                return False
+            allowed = False
+            for cidr in EVENT_ALLOWED_CIDRS.split(","):
+                cidr = cidr.strip()
+                if not cidr:
+                    continue
+                try:
+                    # If no prefix is given, treat as /32 (single IP)
+                    if "/" not in cidr:
+                        cidr = cidr + "/32"
+                    if ip in ipaddress.ip_network(cidr):
+                        allowed = True
+                        break
+                except ValueError:
+                    continue
+            if not allowed:
+                self.respond(404, {"error": "not found"})
+                return False
+
+        # B. Private key header
+        if EVENT_PRIVATE_KEY:
+            supplied_key = self.headers.get("X-Event-Private-Key", "")
+            if not hmac.compare_digest(supplied_key, EVENT_PRIVATE_KEY):
+                self.respond(404, {"error": "not found"})
+                return False
+
+        # C. Blocked IP check
+        try:
+            with dbmod.connect(DATABASE_URL) as conn:
+                if _is_blocked(conn, client_ip):
+                    self.respond(404, {"error": "not found"})
+                    return False
+        except Exception as exc:
+            log.warning("Could not check blocked IPs: %s", exc)
             self.respond(404, {"error": "not found"})
+            return False
+
+        return True
+
+    def do_POST(self):
+        client_ip = self.client_address[0]
+
+        if self.path != "/events":
+            try:
+                with dbmod.connect(DATABASE_URL) as conn:
+                    if _is_blocked(conn, client_ip):
+                        self.respond(404, {"error": "not found"})
+                        return
+                    _block_ip_permanent(conn, client_ip)
+            except Exception as exc:
+                log.warning("Could not record permanent block: %s", exc)
+            self.respond(404, {"error": "not found"})
+            return
+
+        if not self._enforce_security():
             return
 
         supplied_token = self.headers.get("Authorization", "")
         expected_token = f"Bearer {EVENT_TOKEN}"
+        client_ip = self.client_address[0]
 
         if not hmac.compare_digest(supplied_token, expected_token):
-            self.respond(401, {"error": "unauthorized"})
+            try:
+                with dbmod.connect(DATABASE_URL) as conn:
+                    if _is_blocked(conn, client_ip):
+                        self.respond(404, {"error": "not found"})
+                        return
+                    # Whitelisted IPs: temporary block only (1 hour)
+                    # Non-whitelisted IPs: permanent block
+                    if _is_whitelisted(client_ip):
+                        _block_ip_temp(conn, client_ip, seconds=3600)
+                    else:
+                        _block_ip_permanent(conn, client_ip)
+            except Exception as exc:
+                log.warning("Could not record block: %s", exc)
+            self.respond(404, {"error": "not found"})
             return
+
+        try:
+            pass  # No auth failure counter to reset; path blocks are permanent
+        except Exception as exc:
+            log.warning("Could not reset auth failures: %s", exc)
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -152,25 +348,27 @@ class Handler(BaseHTTPRequestHandler):
             if not clean_labels:
                 raise ValueError("event has no valid labels")
 
-            with psycopg.connect(DATABASE_URL) as conn:
-                row = conn.execute(
+            with dbmod.connect(DATABASE_URL) as conn:
+                conn.execute(
                     """
                     INSERT INTO event_queue
                         (event_type, owner_uid, feed_id, article_key, payload)
                     VALUES (%s, %s, %s, %s, %s)
-                    RETURNING id
                     """,
                     (
                         payload["event"],
                         owner_uid,
                         feed_id,
                         str(article_key),
-                        Jsonb(payload),
+                        dbmod.json_param(payload, conn._driver),
                     ),
-                ).fetchone()
+                )
+                event_id = conn.execute("SELECT LAST_INSERT_ID()").fetchone()[0] \
+                    if conn._driver == 'mysql' else conn.execute(
+                        "SELECT LASTVAL()").fetchone()[0]
 
-            log.info("Event stored: id=%s labels=%s", row[0], clean_labels)
-            self.respond(202, {"accepted": True, "event_id": row[0]})
+            log.info("Event stored: id=%s labels=%s", event_id, clean_labels)
+            self.respond(202, {"accepted": True, "event_id": event_id})
 
         except (KeyError, TypeError, ValueError) as exc:
             self.respond(400, {"error": str(exc)})
@@ -180,6 +378,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         log.info("%s - %s", self.address_string(), fmt % args)
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+    daemon_threads = True
 
 
 if __name__ == "__main__":

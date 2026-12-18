@@ -49,9 +49,8 @@ import urllib.request
 import html
 import re
 
-import psycopg
-from psycopg.types.json import Jsonb
-
+import db as dbmod
+import schema as schemamod
 
 log = logging.getLogger("telegram-alerts")
 
@@ -64,6 +63,34 @@ BOT_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 TG_RETRY_DELAY = 2  # seconds between retries
 TG_MAX_RETRIES = 3
+
+
+def get_distinct_labels(conn, owner_uid):
+    """Fetch distinct labels from event_queue; driver-appropriate SQL."""
+    if conn._driver == 'postgres':
+        return conn.execute("""
+            SELECT DISTINCT l.label
+            FROM event_queue e
+            CROSS JOIN LATERAL
+                jsonb_array_elements_text(e.payload->'labels') AS l(label)
+            WHERE e.owner_uid = %s
+            ORDER BY l.label
+        """, (owner_uid,)).fetchall()
+    rows = conn.execute("""
+        SELECT payload
+        FROM event_queue e
+        WHERE e.owner_uid = %s
+    """, (owner_uid,)).fetchall()
+    labels_set = set()
+    for row in rows:
+        try:
+            pl = row[0]
+            if isinstance(pl, str):
+                pl = json.loads(pl)
+            labels_set.update(str(l) for l in (pl.get('labels') or []))
+        except Exception:
+            pass
+    return [(l,) for l in sorted(labels_set)]
 
 
 def telegram(method, data, retry_count=0):
@@ -189,35 +216,15 @@ def send_media_group_upload(chat_id, photo_urls, caption=""):
 
 
 def initialize_bot_schema():
-    with psycopg.connect(DATABASE_URL) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS bot_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                update_offset BIGINT NOT NULL DEFAULT 0
-            );
-
-            INSERT INTO bot_state (id, update_offset)
-            VALUES (1, 0)
-            ON CONFLICT (id) DO NOTHING;
-
-            ALTER TABLE deliveries
-                ADD COLUMN IF NOT EXISTS payload JSONB;
-
-            ALTER TABLE deliveries
-                ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
-
-            ALTER TABLE deliveries
-                ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ
-                NOT NULL DEFAULT now();
-
-            ALTER TABLE deliveries
-                ADD COLUMN IF NOT EXISTS last_error TEXT;
-        """)
+    with dbmod.connect(DATABASE_URL) as conn:
+        stmts = schemamod.schema_for(conn._driver)[1]
+        for sql in stmts:
+            conn.execute(sql)
     log.info("Bot and delivery schema is ready.")
 
 
 def get_subscriber(chat_id):
-    with psycopg.connect(DATABASE_URL) as conn:
+    with dbmod.connect(DATABASE_URL) as conn:
         return conn.execute(
             "SELECT id FROM subscribers WHERE chat_id = %s AND active",
             (chat_id,),
@@ -241,19 +248,33 @@ def handle_message(message):
     argument = parts[1].strip() if len(parts) > 1 else ""
 
     if command == "/start":
-        with psycopg.connect(DATABASE_URL) as conn:
-            conn.execute("""
-                INSERT INTO subscribers (chat_id, username, first_name, active)
-                VALUES (%s, %s, %s, TRUE)
-                ON CONFLICT (chat_id) DO UPDATE SET
-                    username = EXCLUDED.username,
-                    first_name = EXCLUDED.first_name,
-                    active = TRUE
-            """, (
-                chat_id,
-                sender.get("username"),
-                sender.get("first_name"),
-            ))
+        with dbmod.connect(DATABASE_URL) as conn:
+            if conn._driver == "postgres":
+                conn.execute("""
+                    INSERT INTO subscribers (chat_id, username, first_name, active)
+                    VALUES (%s, %s, %s, TRUE)
+                    ON CONFLICT (chat_id) DO UPDATE SET
+                        username = EXCLUDED.username,
+                        first_name = EXCLUDED.first_name,
+                        active = TRUE
+                """, (
+                    chat_id,
+                    sender.get("username"),
+                    sender.get("first_name"),
+                ))
+            else:
+                conn.execute("""
+                    INSERT INTO subscribers (chat_id, username, first_name, active)
+                    VALUES (%s, %s, %s, TRUE)
+                    ON DUPLICATE KEY UPDATE
+                        username = VALUES(username),
+                        first_name = VALUES(first_name),
+                        active = TRUE
+                """, (
+                    chat_id,
+                    sender.get("username"),
+                    sender.get("first_name"),
+                ))
 
         send_message(
             chat_id,
@@ -277,15 +298,8 @@ def handle_message(message):
     subscriber_id = subscriber[0]
 
     if command == "/labels":
-        with psycopg.connect(DATABASE_URL) as conn:
-            rows = conn.execute("""
-                SELECT DISTINCT l.label
-                FROM event_queue e
-                CROSS JOIN LATERAL
-                    jsonb_array_elements_text(e.payload->'labels') AS l(label)
-                WHERE e.owner_uid = %s
-                ORDER BY l.label
-            """, (OWNER_UID,)).fetchall()
+        with dbmod.connect(DATABASE_URL) as conn:
+            rows = get_distinct_labels(conn, OWNER_UID)
 
         if not rows:
             send_message(chat_id, "No labels have arrived from TTRSS yet.")
@@ -299,21 +313,21 @@ def handle_message(message):
     if command in ("/subscribe", "/unsubscribe"):
         if argument.lower() == "all":
             if command == "/subscribe":
-                with psycopg.connect(DATABASE_URL) as conn:
-                    rows = conn.execute("""
-                        SELECT DISTINCT l.label
-                        FROM event_queue e
-                        CROSS JOIN LATERAL
-                            jsonb_array_elements_text(e.payload->'labels') AS l(label)
-                        WHERE e.owner_uid = %s
-                    """, (OWNER_UID,)).fetchall()
+                with dbmod.connect(DATABASE_URL) as conn:
+                    rows = get_distinct_labels(conn, OWNER_UID)
                     labels = [row[0] for row in rows]
                     for lbl in labels:
-                        conn.execute("""
-                            INSERT INTO subscriptions (subscriber_id, owner_uid, label)
-                            VALUES (%s, %s, %s)
-                            ON CONFLICT DO NOTHING
-                        """, (subscriber_id, OWNER_UID, lbl))
+                        if conn._driver == "postgres":
+                            conn.execute("""
+                                INSERT INTO subscriptions (subscriber_id, owner_uid, label)
+                                VALUES (%s, %s, %s)
+                                ON CONFLICT DO NOTHING
+                            """, (subscriber_id, OWNER_UID, lbl))
+                        else:
+                            conn.execute("""
+                                INSERT IGNORE INTO subscriptions (subscriber_id, owner_uid, label)
+                                VALUES (%s, %s, %s)
+                            """, (subscriber_id, OWNER_UID, lbl))
 
                 send_message(
                     chat_id,
@@ -322,7 +336,7 @@ def handle_message(message):
                     else "No labels available from TTRSS yet.",
                 )
             else:
-                with psycopg.connect(DATABASE_URL) as conn:
+                with dbmod.connect(DATABASE_URL) as conn:
                     result = conn.execute("""
                         DELETE FROM subscriptions
                         WHERE subscriber_id = %s AND owner_uid = %s
@@ -340,34 +354,34 @@ def handle_message(message):
             send_message(chat_id, f"Usage: {command} LABEL or {command} all")
             return
 
-        with psycopg.connect(DATABASE_URL) as conn:
-            exists = conn.execute("""
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM event_queue e
-                    CROSS JOIN LATERAL
-                        jsonb_array_elements_text(e.payload->'labels') AS l(label)
-                    WHERE e.owner_uid = %s AND l.label = %s
-                )
-            """, (OWNER_UID, argument)).fetchone()[0]
+        with dbmod.connect(DATABASE_URL) as conn:
+            exists = get_distinct_labels(conn, OWNER_UID)
+            exists = any(row[0] == argument for row in exists)
 
-            if not exists:
-                send_message(
-                    chat_id,
-                    "I haven't seen that label in TTRSS yet. "
-                    "Use /labels to see available labels.",
-                )
-                return
+        if not exists:
+            send_message(
+                chat_id,
+                "I haven't seen that label in TTRSS yet. "
+                "Use /labels to see available labels.",
+            )
+            return
 
+        with dbmod.connect(DATABASE_URL) as conn:
             if command == "/subscribe":
-                conn.execute("""
-                    INSERT INTO subscriptions (subscriber_id, owner_uid, label)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT DO NOTHING
-                """, (subscriber_id, OWNER_UID, argument))
+                if conn._driver == "postgres":
+                    conn.execute("""
+                        INSERT INTO subscriptions (subscriber_id, owner_uid, label)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT DO NOTHING
+                    """, (subscriber_id, OWNER_UID, argument))
+                else:
+                    conn.execute("""
+                        INSERT IGNORE INTO subscriptions (subscriber_id, owner_uid, label)
+                        VALUES (%s, %s, %s)
+                    """, (subscriber_id, OWNER_UID, argument))
                 response = f"Subscribed to: {argument}"
             else:
-                result = conn.execute("""
+                cur = conn.execute("""
                     DELETE FROM subscriptions
                     WHERE subscriber_id = %s
                       AND owner_uid = %s
@@ -375,7 +389,7 @@ def handle_message(message):
                 """, (subscriber_id, OWNER_UID, argument))
                 response = (
                     f"Unsubscribed from: {argument}"
-                    if result.rowcount
+                    if cur.rowcount
                     else f"You weren't subscribed to: {argument}"
                 )
 
@@ -383,7 +397,7 @@ def handle_message(message):
         return
 
     if command == "/subscriptions" or command == "/me":
-        with psycopg.connect(DATABASE_URL) as conn:
+        with dbmod.connect(DATABASE_URL) as conn:
             rows = conn.execute("""
                 SELECT label
                 FROM subscriptions
@@ -414,14 +428,14 @@ def handle_message(message):
 
 
 def get_update_offset():
-    with psycopg.connect(DATABASE_URL) as conn:
+    with dbmod.connect(DATABASE_URL) as conn:
         return conn.execute(
             "SELECT update_offset FROM bot_state WHERE id = 1"
         ).fetchone()[0]
 
 
 def save_update_offset(offset):
-    with psycopg.connect(DATABASE_URL) as conn:
+    with dbmod.connect(DATABASE_URL) as conn:
         conn.execute(
             "UPDATE bot_state SET update_offset = %s WHERE id = 1",
             (offset,),
@@ -457,20 +471,31 @@ def bot_loop():
 
 
 def process_one_event():
-    with psycopg.connect(DATABASE_URL) as conn:
-        row = conn.execute("""
-            SELECT id, owner_uid, article_key, payload
-            FROM event_queue
-            WHERE status = 'pending'
-            ORDER BY id
-            LIMIT 1
-            FOR UPDATE SKIP LOCKED
-        """).fetchone()
+    with dbmod.connect(DATABASE_URL) as conn:
+        if conn._driver == 'postgres':
+            row = conn.execute("""
+                SELECT id, owner_uid, article_key, payload
+                FROM event_queue
+                WHERE status = 'pending'
+                ORDER BY id
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            """).fetchone()
+        else:
+            row = conn.execute("""
+                SELECT id, owner_uid, article_key, payload
+                FROM event_queue
+                WHERE status = 'pending'
+                ORDER BY id
+                LIMIT 1
+            """).fetchone()
 
         if not row:
             return False
 
         event_id, owner_uid, article_key, payload = row
+        if isinstance(payload, str):
+            payload = json.loads(payload)
         labels = sorted(set(
             str(label).strip()
             for label in payload.get("labels", [])
@@ -478,31 +503,63 @@ def process_one_event():
         ))
 
         if labels:
-            subscribers = conn.execute("""
-                SELECT s.id, array_agg(sub.label ORDER BY sub.label)
-                FROM subscribers s
-                JOIN subscriptions sub ON sub.subscriber_id = s.id
-                WHERE s.active
-                  AND sub.owner_uid = %s
-                  AND sub.label = ANY(%s)
-                GROUP BY s.id
-            """, (owner_uid, labels)).fetchall()
+            if conn._driver == 'postgres':
+                subscribers = conn.execute("""
+                    SELECT s.id, array_agg(sub.label ORDER BY sub.label)
+                    FROM subscribers s
+                    JOIN subscriptions sub ON sub.subscriber_id = s.id
+                    WHERE s.active
+                      AND sub.owner_uid = %s
+                      AND sub.label = ANY(%s)
+                    GROUP BY s.id
+                """, (owner_uid, labels)).fetchall()
+            else:
+                subscribers = conn.execute("""
+                    SELECT s.id, GROUP_CONCAT(sub.label ORDER BY sub.label SEPARATOR ',')
+                    FROM subscribers s
+                    JOIN subscriptions sub ON sub.subscriber_id = s.id
+                    WHERE s.active
+                      AND sub.owner_uid = %s
+                      AND sub.label IN ({})
+                    GROUP BY s.id
+                """.format(",".join(["%s"] * len(labels))),
+                    (owner_uid, *labels)).fetchall()
+                subscribers = [
+                    (sub_id, [l for l in (ml or "").split(",") if l])
+                    for sub_id, ml in subscribers
+                ]
 
             for subscriber_id, matching_labels in subscribers:
-                conn.execute("""
-                    INSERT INTO deliveries
-                        (subscriber_id, owner_uid, article_key,
-                         labels, payload)
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON CONFLICT (subscriber_id, owner_uid, article_key)
-                    DO NOTHING
-                """, (
-                    subscriber_id,
-                    owner_uid,
-                    article_key,
-                    matching_labels,
-                    Jsonb(payload),
-                ))
+                if conn._driver == 'postgres':
+                    conn.execute("""
+                        INSERT INTO deliveries
+                            (subscriber_id, owner_uid, article_key,
+                             labels, payload)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (subscriber_id, owner_uid, article_key)
+                        DO NOTHING
+                    """, (
+                        subscriber_id,
+                        owner_uid,
+                        article_key,
+                        json.dumps(matching_labels),
+                        dbmod.json_param(payload, conn._driver),
+                    ))
+                else:
+                    conn.execute("""
+                        INSERT INTO deliveries
+                            (subscriber_id, owner_uid, article_key,
+                             labels, payload)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON DUPLICATE KEY UPDATE
+                            labels = VALUES(labels)
+                    """, (
+                        subscriber_id,
+                        owner_uid,
+                        article_key,
+                        json.dumps(matching_labels),
+                        json.dumps(payload),
+                    ))
 
         conn.execute("""
             UPDATE event_queue
@@ -554,7 +611,7 @@ def format_notification(payload, labels):
 
 
 def deliver_one():
-    with psycopg.connect(DATABASE_URL) as conn:
+    with dbmod.connect(DATABASE_URL) as conn:
         row = conn.execute("""
             SELECT d.id, s.chat_id, d.labels, d.payload
             FROM (
@@ -574,6 +631,10 @@ def deliver_one():
             return False
 
         delivery_id, chat_id, labels, payload = row
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if isinstance(labels, str):
+            labels = json.loads(labels)
 
     try:
         text = format_notification(payload, labels)
@@ -583,7 +644,7 @@ def deliver_one():
         else:
             send_message(chat_id, text)
 
-        with psycopg.connect(DATABASE_URL) as conn:
+        with dbmod.connect(DATABASE_URL) as conn:
             conn.execute("""
                 UPDATE deliveries
                 SET status = 'sent',
@@ -597,14 +658,23 @@ def deliver_one():
     except Exception as exc:
         log.exception("Delivery %s failed.", delivery_id)
 
-        with psycopg.connect(DATABASE_URL) as conn:
-            conn.execute("""
-                UPDATE deliveries
-                SET attempts = attempts + 1,
-                    next_attempt_at = now() + interval '60 seconds',
-                    last_error = %s
-                WHERE id = %s
-            """, (str(exc)[:1000], delivery_id))
+        with dbmod.connect(DATABASE_URL) as conn:
+            if conn._driver == 'postgres':
+                conn.execute("""
+                    UPDATE deliveries
+                    SET attempts = attempts + 1,
+                        next_attempt_at = now() + interval '60 seconds',
+                        last_error = %s
+                    WHERE id = %s
+                """, (str(exc)[:1000], delivery_id))
+            else:
+                conn.execute("""
+                    UPDATE deliveries
+                    SET attempts = attempts + 1,
+                        next_attempt_at = DATE_ADD(NOW(), INTERVAL 60 SECOND),
+                        last_error = %s
+                    WHERE id = %s
+                """, (str(exc)[:1000], delivery_id))
 
     return True
 
