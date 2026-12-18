@@ -3,12 +3,15 @@
 Each statement is a separate string so it can be executed individually
 (pymysql does not support multi-statement executes).
 """
+import logging
+
+SCHEMA_VERSION = 2
 
 SCHEMA_POSTGRES = [
-    # cached_labels is a disposable cache; drop + recreate guarantees the
-    # current schema without manual migration.
     """
-    DROP TABLE IF EXISTS cached_labels
+    CREATE TABLE IF NOT EXISTS schema_version (
+        version INTEGER PRIMARY KEY
+    )
     """,
     """
     CREATE TABLE IF NOT EXISTS cached_labels (
@@ -81,7 +84,9 @@ SCHEMA_POSTGRES = [
 
 SCHEMA_MYSQL = [
     """
-    DROP TABLE IF EXISTS cached_labels
+    CREATE TABLE IF NOT EXISTS schema_version (
+        version INT PRIMARY KEY
+    )
     """,
     """
     CREATE TABLE IF NOT EXISTS cached_labels (
@@ -219,3 +224,76 @@ def schema_for(driver):
         return SCHEMA_POSTGRES, SCHEMA_BOT_POSTGRES
     else:
         return SCHEMA_MYSQL, SCHEMA_BOT_MYSQL
+
+
+def _existing_columns(conn, driver, table):
+    """Return the set of column names for a table in the current schema."""
+    if driver == 'postgres':
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name=%s AND table_schema='public'",
+            (table,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name=%s AND table_schema=DATABASE()",
+            (table,),
+        ).fetchall()
+    return {r[0] for r in rows}
+
+
+def migrate_schema(conn, driver):
+    """Run schema migrations if current version < SCHEMA_VERSION.
+
+    Uses information_schema to check column existence before issuing ALTER,
+    avoiding aborted-transaction errors on fresh or partially-migrated DBs.
+    """
+    try:
+        row = conn.execute("SELECT version FROM schema_version").fetchone()
+        current = row[0] if row else 0
+    except Exception:
+        current = 0
+
+    if current >= SCHEMA_VERSION:
+        return
+
+    # --- migration v2: cached_labels (owner_uid, label) -> (owner_uid, caption, label_id, fg_color, bg_color)
+    cols = _existing_columns(conn, driver, 'cached_labels')
+    log = logging.getLogger("telegram-alerts")
+
+    if 'label' in cols and 'caption' not in cols:
+        if driver == 'postgres':
+            conn.execute("ALTER TABLE cached_labels RENAME COLUMN label TO caption")
+        else:
+            conn.execute("ALTER TABLE cached_labels CHANGE COLUMN label caption VARCHAR(255) NOT NULL")
+        log.info("Renamed cached_labels.label -> caption")
+
+    if 'label_id' not in cols:
+        if driver == 'postgres':
+            conn.execute("ALTER TABLE cached_labels ADD COLUMN IF NOT EXISTS label_id INTEGER")
+        else:
+            conn.execute("ALTER TABLE cached_labels ADD COLUMN label_id INT NULL")
+        log.info("Added cached_labels.label_id")
+
+    if 'fg_color' not in cols:
+        if driver == 'postgres':
+            conn.execute("ALTER TABLE cached_labels ADD COLUMN IF NOT EXISTS fg_color TEXT NOT NULL DEFAULT ''")
+        else:
+            conn.execute("ALTER TABLE cached_labels ADD COLUMN fg_color VARCHAR(15) NOT NULL DEFAULT ''")
+        log.info("Added cached_labels.fg_color")
+
+    if 'bg_color' not in cols:
+        if driver == 'postgres':
+            conn.execute("ALTER TABLE cached_labels ADD COLUMN IF NOT EXISTS bg_color TEXT NOT NULL DEFAULT ''")
+        else:
+            conn.execute("ALTER TABLE cached_labels ADD COLUMN bg_color VARCHAR(15) NOT NULL DEFAULT ''")
+        log.info("Added cached_labels.bg_color")
+
+    conn.execute(
+        ("INSERT INTO schema_version (version) VALUES (%s) ON CONFLICT (version) DO NOTHING"
+         if driver == 'postgres' else
+         "INSERT IGNORE INTO schema_version (version) VALUES (%s)"),
+        (SCHEMA_VERSION,),
+    )
+    log.info("Schema migrated to version %d", SCHEMA_VERSION)

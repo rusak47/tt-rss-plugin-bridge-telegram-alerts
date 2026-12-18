@@ -165,7 +165,8 @@ def initialize_database():
         stmts = schemamod.schema_for(conn._driver)[0]
         for sql in stmts:
             conn.execute(sql)
-    log.info("Database schema is ready.")
+        schemamod.migrate_schema(conn, conn._driver)
+    log.info("Database schema is ready (version=%s).", schemamod.SCHEMA_VERSION)
 
 
 class Handler(BaseHTTPRequestHandler):
