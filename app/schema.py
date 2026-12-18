@@ -5,6 +5,11 @@ Each statement is a separate string so it can be executed individually
 """
 
 SCHEMA_POSTGRES = [
+    # cached_labels is a disposable cache; drop + recreate guarantees the
+    # current schema without manual migration.
+    """
+    DROP TABLE IF EXISTS cached_labels
+    """,
     """
     CREATE TABLE IF NOT EXISTS cached_labels (
         owner_uid INTEGER NOT NULL,
@@ -75,6 +80,9 @@ SCHEMA_POSTGRES = [
 ]
 
 SCHEMA_MYSQL = [
+    """
+    DROP TABLE IF EXISTS cached_labels
+    """,
     """
     CREATE TABLE IF NOT EXISTS cached_labels (
         owner_uid INT NOT NULL,
