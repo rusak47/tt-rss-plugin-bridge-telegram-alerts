@@ -56,7 +56,10 @@ def _is_whitelisted(client_ip):
 def _block_ip_temp(conn, client_ip, seconds=3600):
     """Temporary block with expiry."""
     from datetime import datetime, timezone, timedelta
-    blocked_until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    if conn._driver == "postgres":
+        blocked_until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    else:
+        blocked_until = datetime.utcnow() + timedelta(seconds=seconds)
     if conn._driver == "postgres":
         conn.execute(
             """
@@ -95,7 +98,10 @@ def _is_blocked(conn, client_ip):
     if blocked_until is None:
         return True  # permanent
     from datetime import datetime, timezone
-    now = datetime.now(timezone.utc)
+    if conn._driver == "postgres":
+        now = datetime.now(timezone.utc)
+    else:
+        now = datetime.utcnow()
     if blocked_until > now:
         return True  # still within temporary block
     # Temp block expired: remove row
@@ -174,6 +180,10 @@ class Handler(BaseHTTPRequestHandler):
                 log.warning("Could not record permanent block: %s", exc)
         self.respond(404, {"error": "not found"})
 
+    # Cloak server identity
+    def version_string(self):
+        return "Dummy Server"
+    
     def respond(self, status, body):
         data = json.dumps(body).encode("utf-8")
         self.send_response(status)
@@ -312,10 +322,16 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {"error": "invalid JSON"})
             return
 
+        event_type = payload.get("event")
+
+        if event_type == "labels_sync":
+            self._handle_labels_sync(payload)
+            return
+
         article = payload.get("article")
         labels = payload.get("labels")
 
-        if payload.get("event") != "article_labels_matched":
+        if event_type != "article_labels_matched":
             self.respond(400, {"error": "invalid event type"})
             return
 
@@ -375,6 +391,34 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             log.exception("Event storage failed: %s", exc)
             self.respond(500, {"error": "event storage failed"})
+
+    def _handle_labels_sync(self, payload):
+        """Handle labels_sync event directly — no queue."""
+        if "owner_uid" not in payload:
+            self.respond(400, {"error": "labels_sync requires owner_uid"})
+            return
+        if "available_labels" not in payload:
+            self.respond(400, {"error": "labels_sync requires available_labels"})
+            return
+        available_labels = payload["available_labels"]
+        if not isinstance(available_labels, list):
+            self.respond(400, {"error": "available_labels must be an array"})
+            return
+        owner_uid = int(payload["owner_uid"])
+        clean_labels = [str(l).strip() for l in available_labels if str(l).strip()]
+        try:
+            with dbmod.connect(DATABASE_URL) as conn:
+                conn.execute("DELETE FROM cached_labels WHERE owner_uid = %s", (owner_uid,))
+                for label in clean_labels:
+                    conn.execute(
+                        "INSERT INTO cached_labels (owner_uid, label) VALUES (%s, %s)",
+                        (owner_uid, label),
+                    )
+            log.info("labels_sync: owner_uid=%s, labels=%s", owner_uid, clean_labels)
+            self.respond(202, {"accepted": True})
+        except Exception as exc:
+            log.exception("labels_sync failed: %s", exc)
+            self.respond(500, {"error": "labels sync failed"})
 
     def log_message(self, fmt, *args):
         log.info("%s - %s", self.address_string(), fmt % args)

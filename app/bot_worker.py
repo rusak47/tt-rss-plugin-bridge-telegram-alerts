@@ -66,31 +66,11 @@ TG_MAX_RETRIES = 3
 
 
 def get_distinct_labels(conn, owner_uid):
-    """Fetch distinct labels from event_queue; driver-appropriate SQL."""
-    if conn._driver == 'postgres':
-        return conn.execute("""
-            SELECT DISTINCT l.label
-            FROM event_queue e
-            CROSS JOIN LATERAL
-                jsonb_array_elements_text(e.payload->'labels') AS l(label)
-            WHERE e.owner_uid = %s
-            ORDER BY l.label
-        """, (owner_uid,)).fetchall()
-    rows = conn.execute("""
-        SELECT payload
-        FROM event_queue e
-        WHERE e.owner_uid = %s
-    """, (owner_uid,)).fetchall()
-    labels_set = set()
-    for row in rows:
-        try:
-            pl = row[0]
-            if isinstance(pl, str):
-                pl = json.loads(pl)
-            labels_set.update(str(l) for l in (pl.get('labels') or []))
-        except Exception:
-            pass
-    return [(l,) for l in sorted(labels_set)]
+    """Fetch distinct labels from cached_labels table."""
+    return conn.execute(
+        "SELECT label FROM cached_labels WHERE owner_uid = %s ORDER BY label",
+        (owner_uid,),
+    ).fetchall()
 
 
 def telegram(method, data, retry_count=0):
@@ -501,6 +481,25 @@ def process_one_event():
             for label in payload.get("labels", [])
             if str(label).strip()
         ))
+
+        for label in labels:
+            if conn._driver == 'postgres':
+                conn.execute(
+                    """
+                    INSERT INTO cached_labels (owner_uid, label)
+                    VALUES (%s, %s)
+                    ON CONFLICT (owner_uid, label) DO NOTHING
+                    """,
+                    (owner_uid, label),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT IGNORE INTO cached_labels (owner_uid, label)
+                    VALUES (%s, %s)
+                    """,
+                    (owner_uid, label),
+                )
 
         if labels:
             if conn._driver == 'postgres':

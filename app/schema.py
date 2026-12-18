@@ -6,6 +6,13 @@ Each statement is a separate string so it can be executed individually
 
 SCHEMA_POSTGRES = [
     """
+    CREATE TABLE IF NOT EXISTS cached_labels (
+        owner_uid INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        PRIMARY KEY (owner_uid, label)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS blocked_ips (
         ip TEXT PRIMARY KEY,
         failed_attempts INTEGER NOT NULL DEFAULT 0,
@@ -65,6 +72,13 @@ SCHEMA_POSTGRES = [
 ]
 
 SCHEMA_MYSQL = [
+    """
+    CREATE TABLE IF NOT EXISTS cached_labels (
+        owner_uid INT NOT NULL,
+        label VARCHAR(255) NOT NULL,
+        PRIMARY KEY (owner_uid, label)
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS blocked_ips (
         ip VARCHAR(255) PRIMARY KEY,
