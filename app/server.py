@@ -137,7 +137,6 @@ def _is_blocked(conn, client_ip):
     conn.execute("DELETE FROM blocked_ips WHERE ip=%s", (client_ip,))
     conn.commit()
     return False
-    pass  # No-op: only permanent path-probing blocks. Auth failures don't create block rows.
 
 
 def _block_ip_permanent(conn, client_ip):
@@ -197,6 +196,8 @@ def initialize_database():
         schemamod.migrate_schema(conn, conn._driver)
     log.info("Database schema is ready (version=%s).", schemamod.SCHEMA_VERSION)
 
+def _eq(a, b):
+    return hmac.compare_digest(a.encode("utf-8", "replace"), b.encode("utf-8", "replace"))
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # socket timeout for the whole connection (slow-client guard)
@@ -207,15 +208,23 @@ class Handler(BaseHTTPRequestHandler):
             self.request.do_handshake()
         super().setup()
 
+    def _allowlisted_or_404(self):
+        # Fail fast, Without touching database and spamming log.
+        if not EVENT_ALLOWED_CIDRS or _is_whitelisted(self.client_address[0]):
+            return True
+        self.respond(404, {"error": "not found"}) 
+        return False
+
     def send_error(self, code, message=None, explain=None):
         client_ip = getattr(self, 'client_address', [None])[0]
         if client_ip:
-            log.warning("Permanent block for %s (unsupported method %s)", client_ip, self.command)
             try:
                 with dbmod.connect(DATABASE_URL) as conn:
-                    _block_ip_permanent(conn, client_ip)
+                    # Temp block for unsupported methods; only allowlisted
+                    # senders ever reach this code (fail-closed pre-filter).
+                    _block_ip_temp(conn, client_ip, seconds=3600)
             except Exception as exc:
-                log.warning("Could not record permanent block: %s", exc)
+                log.warning("Could not record temp block: %s", exc)
         self.respond(404, {"error": "not found"})
 
     # Cloak server identity
@@ -232,6 +241,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         client_ip = self.client_address[0]
+        if self._allowlisted_or_404() == False:
+            return
 
         if self.path == "/health":
             try:
@@ -252,43 +263,18 @@ class Handler(BaseHTTPRequestHandler):
                 if _is_blocked(conn, client_ip):
                     self.respond(404, {"error": "not found"})
                     return
-                _block_ip_permanent(conn, client_ip)
+                _block_ip_temp(conn, client_ip, seconds=3600)
         except Exception as exc:
-            log.warning("Could not record permanent block: %s", exc)
+            log.warning("Could not record temp block: %s", exc)
         self.respond(404, {"error": "not found"})
 
     def _enforce_security(self):
         client_ip = self.client_address[0]
 
-        # A. CIDR allowlist
-        if EVENT_ALLOWED_CIDRS:
-            try:
-                ip = ipaddress.ip_address(client_ip)
-            except ValueError:
-                self.respond(404, {"error": "not found"})
-                return False
-            allowed = False
-            for cidr in EVENT_ALLOWED_CIDRS.split(","):
-                cidr = cidr.strip()
-                if not cidr:
-                    continue
-                try:
-                    # If no prefix is given, treat as /32 (single IP)
-                    if "/" not in cidr:
-                        cidr = cidr + "/32"
-                    if ip in ipaddress.ip_network(cidr):
-                        allowed = True
-                        break
-                except ValueError:
-                    continue
-            if not allowed:
-                self.respond(404, {"error": "not found"})
-                return False
-
         # B. Private key header
         if EVENT_PRIVATE_KEY:
             supplied_key = self.headers.get("X-Event-Private-Key", "")
-            if not hmac.compare_digest(supplied_key, EVENT_PRIVATE_KEY):
+            if not _eq(supplied_key, EVENT_PRIVATE_KEY):
                 self.respond(404, {"error": "not found"})
                 return False
 
@@ -307,6 +293,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         client_ip = self.client_address[0]
+        if self._allowlisted_or_404() == False:
+            return
 
         if self.path != "/events":
             try:
@@ -314,9 +302,9 @@ class Handler(BaseHTTPRequestHandler):
                     if _is_blocked(conn, client_ip):
                         self.respond(404, {"error": "not found"})
                         return
-                    _block_ip_permanent(conn, client_ip)
+                    _block_ip_temp(conn, client_ip, seconds=3600)
             except Exception as exc:
-                log.warning("Could not record permanent block: %s", exc)
+                log.warning("Could not record temp block: %s", exc)
             self.respond(404, {"error": "not found"})
             return
 
@@ -327,27 +315,19 @@ class Handler(BaseHTTPRequestHandler):
         expected_token = f"Bearer {EVENT_TOKEN}"
         client_ip = self.client_address[0]
 
-        if not hmac.compare_digest(supplied_token, expected_token):
+        if not _eq(supplied_token, expected_token):
             try:
                 with dbmod.connect(DATABASE_URL) as conn:
                     if _is_blocked(conn, client_ip):
                         self.respond(404, {"error": "not found"})
                         return
-                    # Whitelisted IPs: temporary block only (1 hour)
-                    # Non-whitelisted IPs: permanent block
-                    if _is_whitelisted(client_ip):
-                        _block_ip_temp(conn, client_ip, seconds=3600)
-                    else:
-                        _block_ip_permanent(conn, client_ip)
+                    # Temp block on auth failure for all allowlisted senders;
+                    # permanent blocks only hurt your own sender (fail-closed).
+                    _block_ip_temp(conn, client_ip, seconds=3600)
             except Exception as exc:
-                log.warning("Could not record block: %s", exc)
+                log.warning("Could not record temp block: %s", exc)
             self.respond(404, {"error": "not found"})
             return
-
-        try:
-            pass  # No auth failure counter to reset; path blocks are permanent
-        except Exception as exc:
-            log.warning("Could not reset auth failures: %s", exc)
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -356,6 +336,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                self.respond(400, {"error": "payload must be a JSON object"})
+                return
         except (ValueError, json.JSONDecodeError):
             self.respond(400, {"error": "invalid JSON"})
             return
@@ -442,8 +425,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(available_labels, list):
             self.respond(400, {"error": "available_labels must be an array"})
             return
-        owner_uid = int(payload["owner_uid"])
         try:
+            owner_uid = int(payload["owner_uid"])
             import re
             with dbmod.connect(DATABASE_URL) as conn:
                 conn.execute("DELETE FROM cached_labels WHERE owner_uid = %s", (owner_uid,))
@@ -467,20 +450,38 @@ class Handler(BaseHTTPRequestHandler):
                         )
             log.info("labels_sync: owner_uid=%s, labels=%d", owner_uid, len(available_labels))
             self.respond(202, {"accepted": True})
+        except (KeyError, TypeError, ValueError) as exc:
+            self.respond(400, {"error": str(exc)})
         except Exception as exc:
             log.exception("labels_sync failed: %s", exc)
             self.respond(500, {"error": "labels sync failed"})
 
     def log_message(self, fmt, *args):
-        log.info("%s - %s", self.address_string(), fmt % args)
+        msg = fmt % args
+        msg = "".join(c if c.isprintable() else "\\x%02x" % ord(c) for c in msg)
+        log.info("%s - %s", self.address_string(), msg)
 
-
+import threading
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    max_connections = 32
 
     def __init__(self, server_address, handler_class, ssl_context=None):
-        self.ssl_context = ssl_context  # type: Optional[ssl.SSLContext]
+        self.ssl_context = ssl_context
+        self._slots = threading.BoundedSemaphore(self.max_connections)
         super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(False):
+            self.shutdown_request(request)   # full: drop instead of queueing
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def get_request(self):
         sock, addr = super().get_request()
@@ -499,6 +500,19 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
             super().handle_error(request, client_address)
 
 
+def validate_config():
+    problems = []
+    if len(EVENT_TOKEN) < 32:
+        problems.append("EVENT_TOKEN must be at least 32 characters")
+    if not EVENT_ALLOWED_CIDRS.strip() and os.getenv("ALLOW_OPEN_ACCESS") != "1":
+        problems.append("EVENT_ALLOWED_CIDRS is empty (set ALLOW_OPEN_ACCESS=1 to override)")
+    if EVENT_PRIVATE_KEY and len(EVENT_PRIVATE_KEY) < 32:
+        problems.append("EVENT_PRIVATE_KEY is shorter than 32 characters")
+    for p in problems:
+        log.error("Config: %s", p)
+    if problems:
+        sys.exit(1)
+
 if __name__ == "__main__":
     import signal
 
@@ -507,6 +521,8 @@ if __name__ == "__main__":
         format="%(asctime)s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+
+    validate_config()
 
     ssl_ctx = None
     if PORT in TLS_PORTS:

@@ -177,7 +177,7 @@ def test_private_key_correct_passes():
 
 
 def test_bearer_failure_increments_counter():
-    """Bearer auth failure is rejected with 404 and permanent block written."""
+    """Bearer auth failure is rejected with 404 and temp block written."""
     ctx, executes = mock_connect(driver="postgres", log_executes=True)
     with ctx:
         h = get_handler("POST", "/events", headers={"Authorization": "Bearer wrong"}, client_ip="1.2.3.4")
@@ -189,7 +189,7 @@ def test_bearer_failure_increments_counter():
 
 
 def test_bearer_failure_at_threshold_permanent_block():
-    """At threshold, IP is permanently blocked (row exists)."""
+    """IP already blocked gets 404 (check C before auth)."""
     ctx, executes = mock_connect(driver="postgres", blocked=True, log_executes=True)
     with ctx:
         h = get_handler("POST", "/events", headers={"Authorization": "Bearer wrong"}, client_ip="1.2.3.4")

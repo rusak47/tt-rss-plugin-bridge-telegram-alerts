@@ -8,7 +8,7 @@ SMOKE_MDB="ta-smoke-mariadb"
 SMOKE_PG="ta-smoke-postgres"
 SMOKE_APP="ta-smoke-app"
 SMOKE_PORT="${SMOKE_PORT:-18080}"
-SMOKE_TOKEN="smoketoken"
+SMOKE_TOKEN="smoketoken0123456789012345678901234567890"
 
 smoke_wait_healthy() {
     local container="$1" attempts="${2:-60}"
@@ -73,6 +73,7 @@ smoke_run_driver() {
         -p "${SMOKE_PORT}:8080" -w /app \
         -e DATABASE_URL="$dsn" \
         -e EVENT_TOKEN="$SMOKE_TOKEN" \
+        -e ALLOW_OPEN_ACCESS=1 \
         -e TELEGRAM_BOT_TOKEN=dummy-smoke-token \
         -v "$PWD/app:/app/app" \
         python:3.12-slim bash -c "pip install --no-cache-dir -q pymysql psycopg[binary]==3.2.9 && python -u app/server.py" \
@@ -111,27 +112,27 @@ smoke_run_driver() {
     [ "$code" = "404" ] || smoke_fail "expected 404 for OPTIONS on ${driver}, got ${code}"
     echo "  options rejection: OK (404)"
 
-    # Auth failure must be rejected with 404 and PERMANENTLY BLOCK the IP.
+    # Auth failure must be rejected with 404 and TEMPORARILY BLOCK the IP.
     code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${SMOKE_PORT}/events" \
         -H "Authorization: Bearer wrong" -H "Content-Type: application/json" -d '{}')
     [ "$code" = "404" ] || smoke_fail "expected 404 for bad token on ${driver}, got ${code}"
     echo "  auth rejection: OK (404)"
 
-    # Verify IP is now permanently blocked.
+    # Verify IP is now temporarily blocked (blocked_until set, not NULL).
     if [ "$driver" = "mariadb" ]; then
         local blocked
         blocked=$(docker exec "$SMOKE_MDB" mariadb -uta_smoke -pta_smoke ta_smoke -N -B \
-            -e "SELECT COUNT(*) FROM blocked_ips WHERE ip='172.21.0.1' AND blocked_until IS NULL")
-        [ "$blocked" = "1" ] || smoke_fail "IP not permanently blocked after auth failure (MariaDB: count=$blocked)"
+            -e "SELECT COUNT(*) FROM blocked_ips WHERE ip='172.21.0.1' AND blocked_until IS NOT NULL")
+        [ "$blocked" = "1" ] || smoke_fail "IP not temporarily blocked after auth failure (MariaDB: count=$blocked)"
     else
         local blocked
         blocked=$(docker exec "$SMOKE_PG" psql -U smoke -d ta_smoke -t -A -c \
-            "SELECT COUNT(*) FROM blocked_ips WHERE ip='172.21.0.1' AND blocked_until IS NULL")
-        [ "$blocked" = "1" ] || smoke_fail "IP not permanently blocked after auth failure (Postgres: count=$blocked)"
+            "SELECT COUNT(*) FROM blocked_ips WHERE ip='172.21.0.1' AND blocked_until IS NOT NULL")
+        [ "$blocked" = "1" ] || smoke_fail "IP not temporarily blocked after auth failure (Postgres: count=$blocked)"
     fi
-    echo "  permanent block after auth failure: OK"
+    echo "  temp block after auth failure: OK"
 
-    # Path probing (GET /nonexistent) must be rejected with 404 and PERMANENTLY BLOCK the IP.
+    # Path probing (GET /nonexistent) must be rejected with 404 and TEMPORARILY BLOCK the IP.
     code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${SMOKE_PORT}/nonexistent")
     [ "$code" = "404" ] || smoke_fail "expected 404 for nonexistent path on ${driver}, got ${code}"
     echo "  path probing rejection: OK (404)"
@@ -139,15 +140,15 @@ smoke_run_driver() {
     if [ "$driver" = "mariadb" ]; then
         local blocked
         blocked=$(docker exec "$SMOKE_MDB" mariadb -uta_smoke -pta_smoke ta_smoke -N -B \
-            -e "SELECT COUNT(*) FROM blocked_ips WHERE ip='172.21.0.1' AND blocked_until IS NULL")
+            -e "SELECT COUNT(*) FROM blocked_ips WHERE ip='172.21.0.1' AND blocked_until IS NOT NULL")
         [ "$blocked" = "1" ] || smoke_fail "IP not blocked after path probing (MariaDB: count=$blocked)"
     else
         local blocked
         blocked=$(docker exec "$SMOKE_PG" psql -U smoke -d ta_smoke -t -A -c \
-            "SELECT COUNT(*) FROM blocked_ips WHERE ip='172.21.0.1' AND blocked_until IS NULL")
+            "SELECT COUNT(*) FROM blocked_ips WHERE ip='172.21.0.1' AND blocked_until IS NOT NULL")
         [ "$blocked" = "1" ] || smoke_fail "IP not blocked after path probing (Postgres: count=$blocked)"
     fi
-    echo "  permanent block after path probing: OK"
+    echo "  temp block after path probing: OK"
 
     # Clear blocked_ips so subsequent valid event tests can proceed.
     if [ "$driver" = "mariadb" ]; then
