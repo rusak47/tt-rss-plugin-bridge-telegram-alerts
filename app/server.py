@@ -200,13 +200,33 @@ def _eq(a, b):
     return hmac.compare_digest(a.encode("utf-8", "replace"), b.encode("utf-8", "replace"))
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 30  # socket timeout for the whole connection (slow-client guard)
+    timeout = 10  # per-operation timeout (slow-client guard)
+    CONNECTION_DEADLINE = 15  # total seconds: handshake + headers + body + response
 
     def setup(self):
         if isinstance(self.request, ssl.SSLSocket):
             self.request.settimeout(10)
             self.request.do_handshake()
         super().setup()
+
+    def handle(self):
+        # Hard total deadline per connection (slowloris fix). The server is
+        # HTTP/1.0: one connection is one request, so 15s is plenty.
+        timer = threading.Timer(self.CONNECTION_DEADLINE, self._abort)
+        timer.daemon = True
+        timer.start()
+        try:
+            super().handle()
+        finally:
+            timer.cancel()
+
+    def _abort(self):
+        try:
+            # Plain socket shutdown. SSLSocket.shutdown() would also discard
+            # the TLS object while another thread is still reading from it.
+            socket.socket.shutdown(self.request, socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def _allowlisted_or_404(self):
         # Fail fast, Without touching database and spamming log.
@@ -464,15 +484,34 @@ class Handler(BaseHTTPRequestHandler):
 import threading
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
-    max_connections = 32
+    max_connections = 64
+    max_per_ip = 8
 
     def __init__(self, server_address, handler_class, ssl_context=None):
         self.ssl_context = ssl_context
         self._slots = threading.BoundedSemaphore(self.max_connections)
+        self._lock = threading.Lock()
+        self._per_ip = {}
         super().__init__(server_address, handler_class)
 
     def process_request(self, request, client_address):
+        ip = client_address[0]
+        # Drop non-allowlisted IPs before any thread, TLS handshake, or DB work.
+        if EVENT_ALLOWED_CIDRS and not _is_whitelisted(ip):
+            self.shutdown_request(request)
+            return
+        # Per-IP cap: stop a single slow client from holding all slots.
+        with self._lock:
+            count = self._per_ip.get(ip, 0)
+            if count >= self.max_per_ip:
+                self.shutdown_request(request)
+                return
+            self._per_ip[ip] = count + 1
         if not self._slots.acquire(False):
+            with self._lock:
+                self._per_ip[ip] -= 1
+                if self._per_ip[ip] <= 0:
+                    del self._per_ip[ip]
             self.shutdown_request(request)   # full: drop instead of queueing
             return
         super().process_request(request, client_address)
@@ -482,6 +521,11 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
+            with self._lock:
+                ip = client_address[0]
+                self._per_ip[ip] -= 1
+                if self._per_ip[ip] <= 0:
+                    del self._per_ip[ip]
 
     def get_request(self):
         sock, addr = super().get_request()
@@ -494,7 +538,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
-        if isinstance(exc, (ssl.SSLError, ConnectionError, socket.timeout)):
+        if isinstance(exc, OSError):
             log.info("Connection from %s dropped: %s", client_address[0], exc)
         else:
             super().handle_error(request, client_address)
