@@ -5,6 +5,9 @@ import logging
 import os
 import socketserver
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import ssl
+import socket
+import sys
 
 import db as dbmod
 import schema as schemamod
@@ -23,6 +26,13 @@ log = logging.getLogger("telegram-alerts")
 HOST = "0.0.0.0"
 PORT = int(os.getenv("PORT", "8080"))
 
+# Ports that must be served over TLS (comma-separated).
+TLS_PORTS = {
+    int(p) for p in os.getenv("TLS_PORTS", "443,8443").split(",") if p.strip()
+}
+TLS_CERT_FILE = os.getenv("TLS_CERT_FILE", "/app/certs/fullchain.pem")
+TLS_KEY_FILE = os.getenv("TLS_KEY_FILE", "/app/certs/privkey.pem")
+
 DATABASE_URL = os.environ["DATABASE_URL"]
 EVENT_TOKEN = os.environ["EVENT_TOKEN"]
 
@@ -30,6 +40,25 @@ MAX_FAILED_AUTH = int(os.getenv("MAX_FAILED_AUTH", "1"))
 EVENT_ALLOWED_CIDRS = os.getenv("EVENT_ALLOWED_CIDRS", "")
 EVENT_PRIVATE_KEY = os.getenv("EVENT_PRIVATE_KEY", "")
 
+def build_ssl_context():
+    """Return an SSLContext, or raise RuntimeError with a readable reason."""
+    for label, path in (("certificate", TLS_CERT_FILE),
+                        ("private key", TLS_KEY_FILE)):
+        if not os.path.isfile(path):
+            raise RuntimeError("%s not found: %s" % (label, path))
+        if not os.access(path, os.R_OK):
+            raise RuntimeError("%s not readable: %s" % (label, path))
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.options |= ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
+    try:
+        ctx.load_cert_chain(TLS_CERT_FILE, TLS_KEY_FILE)
+    except (ssl.SSLError, OSError) as exc:
+        raise RuntimeError(
+            "cannot load certificate/key (%s, %s): %s"
+            % (TLS_CERT_FILE, TLS_KEY_FILE, exc)
+        )
+    return ctx
 
 def _is_whitelisted(client_ip):
     """Check if IP is in EVENT_ALLOWED_CIDRS."""
@@ -170,6 +199,14 @@ def initialize_database():
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 30  # socket timeout for the whole connection (slow-client guard)
+
+    def setup(self):
+        if isinstance(self.request, ssl.SSLSocket):
+            self.request.settimeout(10)
+            self.request.do_handshake()
+        super().setup()
+
     def send_error(self, code, message=None, explain=None):
         client_ip = getattr(self, 'client_address', [None])[0]
         if client_ip:
@@ -441,16 +478,57 @@ class Handler(BaseHTTPRequestHandler):
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+    def __init__(self, server_address, handler_class, ssl_context=None):
+        self.ssl_context = ssl_context  # type: Optional[ssl.SSLContext]
+        super().__init__(server_address, handler_class)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        if self.ssl_context is not None:
+            # Handshake is deferred to Handler.setup() (worker thread), so a
+            # slow or silent client can't block the accept loop.
+            sock = self.ssl_context.wrap_socket(
+                sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ssl.SSLError, ConnectionError, socket.timeout)):
+            log.info("Connection from %s dropped: %s", client_address[0], exc)
+        else:
+            super().handle_error(request, client_address)
+
 
 if __name__ == "__main__":
+    import signal
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
+    ssl_ctx = None
+    if PORT in TLS_PORTS:
+        try:
+            ssl_ctx = build_ssl_context()
+        except RuntimeError as exc:
+            log.error("Port %s is configured as a TLS port, but %s", PORT, exc)
+            sys.exit(1)
+
     initialize_database()
     start_background_workers()
 
-    log.info("Event receiver listening on port %s.", PORT)
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    server = ThreadingHTTPServer((HOST, PORT), Handler, ssl_context=ssl_ctx)
+    if ssl_ctx is not None:
+        def _reload_tls(signum, frame):
+            try:
+                server.ssl_context = build_ssl_context()
+                log.warning("TLS certificate reloaded.")
+            except RuntimeError as exc:
+                log.error("TLS reload failed, keeping old certificate: %s", exc)
+        signal.signal(signal.SIGHUP, _reload_tls)
+
+    log.info("Event receiver listening on port %s (%s).", PORT, "TLS" if ssl_ctx else "plain HTTP")
+    server.serve_forever()
+
