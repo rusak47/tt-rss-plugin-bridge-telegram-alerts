@@ -3,11 +3,12 @@ import ipaddress
 import json
 import logging
 import os
-import socketserver
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import ssl
 import socket
+import socketserver
+import ssl
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import db as dbmod
 import schema as schemamod
@@ -36,9 +37,17 @@ TLS_KEY_FILE = os.getenv("TLS_KEY_FILE", "/app/certs/privkey.pem")
 DATABASE_URL = os.environ["DATABASE_URL"]
 EVENT_TOKEN = os.environ["EVENT_TOKEN"]
 
-MAX_FAILED_AUTH = int(os.getenv("MAX_FAILED_AUTH", "1"))
+MAX_FAILED_AUTH = int(os.getenv("MAX_FAILED_AUTH", "1"))  # reserved
 EVENT_ALLOWED_CIDRS = os.getenv("EVENT_ALLOWED_CIDRS", "")
 EVENT_PRIVATE_KEY = os.getenv("EVENT_PRIVATE_KEY", "")
+
+try:
+    ALLOWED_NETS = [
+        ipaddress.ip_network(p.strip(), strict=False)
+        for p in EVENT_ALLOWED_CIDRS.split(",") if p.strip()
+    ]
+except ValueError as exc:
+    sys.exit("EVENT_ALLOWED_CIDRS is invalid: %s" % exc)
 
 def build_ssl_context():
     """Return an SSLContext, or raise RuntimeError with a readable reason."""
@@ -49,7 +58,7 @@ def build_ssl_context():
         if not os.access(path, os.R_OK):
             raise RuntimeError("%s not readable: %s" % (label, path))
 
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     ctx.options |= ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
     try:
         ctx.load_cert_chain(TLS_CERT_FILE, TLS_KEY_FILE)
@@ -62,24 +71,13 @@ def build_ssl_context():
 
 def _is_whitelisted(client_ip):
     """Check if IP is in EVENT_ALLOWED_CIDRS."""
-    if not EVENT_ALLOWED_CIDRS:
+    if not ALLOWED_NETS:
         return False
     try:
         ip = ipaddress.ip_address(client_ip)
     except ValueError:
         return False
-    for cidr in EVENT_ALLOWED_CIDRS.split(","):
-        cidr = cidr.strip()
-        if not cidr:
-            continue
-        try:
-            if "/" not in cidr:
-                cidr = cidr + "/32"
-            if ip in ipaddress.ip_network(cidr):
-                return True
-        except ValueError:
-            continue
-    return False
+    return any(ip in net for net in ALLOWED_NETS)
 
 
 def _block_ip_temp(conn, client_ip, seconds=3600):
@@ -163,31 +161,6 @@ def _block_ip_permanent(conn, client_ip):
         )
 
 
-def _reset_auth_failures(conn, client_ip):
-    if conn._driver == "postgres":
-        conn.execute(
-            """
-            INSERT INTO blocked_ips (ip, failed_attempts, blocked_until)
-            VALUES (%s, 0, NULL)
-            ON CONFLICT (ip) DO UPDATE
-                SET failed_attempts = 0,
-                    blocked_until = NULL
-            """,
-            (client_ip,),
-        )
-    else:
-        conn.execute(
-            """
-            INSERT INTO blocked_ips (ip, failed_attempts, blocked_until)
-            VALUES (%s, 0, NULL)
-            ON DUPLICATE KEY UPDATE
-                failed_attempts = 0,
-                blocked_until = NULL
-            """,
-            (client_ip,),
-        )
-
-
 def initialize_database():
     with dbmod.connect(DATABASE_URL) as conn:
         stmts = schemamod.schema_for(conn._driver)[0]
@@ -204,21 +177,27 @@ class Handler(BaseHTTPRequestHandler):
     CONNECTION_DEADLINE = 15  # total seconds: handshake + headers + body + response
 
     def setup(self):
-        if isinstance(self.request, ssl.SSLSocket):
-            self.request.settimeout(10)
-            self.request.do_handshake()
-        super().setup()
-
-    def handle(self):
-        # Hard total deadline per connection (slowloris fix). The server is
-        # HTTP/1.0: one connection is one request, so 15s is plenty.
-        timer = threading.Timer(self.CONNECTION_DEADLINE, self._abort)
-        timer.daemon = True
-        timer.start()
+        self._timer = threading.Timer(self.CONNECTION_DEADLINE, self._abort)
+        self._timer.daemon = True
+        self._timer.start()
         try:
-            super().handle()
+            if isinstance(self.request, ssl.SSLSocket):
+                self.request.settimeout(self.timeout)
+                try:
+                    self.request.do_handshake()
+                except OSError as exc:
+                    raise ConnectionAbortedError(
+                        "TLS handshake failed: %s" % exc)
+            super().setup()
+        except BaseException:
+            self._timer.cancel()       # finish() is not called if setup() raises
+            raise
+
+    def finish(self):
+        try:
+            super().finish()
         finally:
-            timer.cancel()
+            self._timer.cancel()
 
     def _abort(self):
         try:
@@ -236,15 +215,6 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def send_error(self, code, message=None, explain=None):
-        client_ip = getattr(self, 'client_address', [None])[0]
-        if client_ip:
-            try:
-                with dbmod.connect(DATABASE_URL) as conn:
-                    # Temp block for unsupported methods; only allowlisted
-                    # senders ever reach this code (fail-closed pre-filter).
-                    _block_ip_temp(conn, client_ip, seconds=3600)
-            except Exception as exc:
-                log.warning("Could not record temp block: %s", exc)
         self.respond(404, {"error": "not found"})
 
     # Cloak server identity
@@ -261,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         client_ip = self.client_address[0]
-        if self._allowlisted_or_404() == False:
+        if not self._allowlisted_or_404():
             return
 
         if self.path == "/health":
@@ -276,16 +246,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(503, {"status": "error", "database": "unavailable"})
             return
 
-        # Any other GET path: check if already blocked; if so, just 404.
-        # Only block if not already blocked.
-        try:
-            with dbmod.connect(DATABASE_URL) as conn:
-                if _is_blocked(conn, client_ip):
-                    self.respond(404, {"error": "not found"})
-                    return
-                _block_ip_temp(conn, client_ip, seconds=3600)
-        except Exception as exc:
-            log.warning("Could not record temp block: %s", exc)
+        # Any other GET path: 404, no blocking (allowlist + token gate keep us safe).
         self.respond(404, {"error": "not found"})
 
     def _enforce_security(self):
@@ -313,18 +274,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         client_ip = self.client_address[0]
-        if self._allowlisted_or_404() == False:
+        if not self._allowlisted_or_404():
             return
 
         if self.path != "/events":
-            try:
-                with dbmod.connect(DATABASE_URL) as conn:
-                    if _is_blocked(conn, client_ip):
-                        self.respond(404, {"error": "not found"})
-                        return
-                    _block_ip_temp(conn, client_ip, seconds=3600)
-            except Exception as exc:
-                log.warning("Could not record temp block: %s", exc)
             self.respond(404, {"error": "not found"})
             return
 
@@ -359,7 +312,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 self.respond(400, {"error": "payload must be a JSON object"})
                 return
-        except (ValueError, json.JSONDecodeError):
+        except (ValueError, RecursionError):
             self.respond(400, {"error": "invalid JSON"})
             return
 
@@ -481,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
         msg = "".join(c if c.isprintable() else "\\x%02x" % ord(c) for c in msg)
         log.info("%s - %s", self.address_string(), msg)
 
-import threading
+
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     max_connections = 64
@@ -504,6 +457,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
         with self._lock:
             count = self._per_ip.get(ip, 0)
             if count >= self.max_per_ip:
+                log.warning("Connection from %s dropped: per-IP cap reached", ip)
                 self.shutdown_request(request)
                 return
             self._per_ip[ip] = count + 1
@@ -512,9 +466,20 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
                 self._per_ip[ip] -= 1
                 if self._per_ip[ip] <= 0:
                     del self._per_ip[ip]
+            log.warning("Connection from %s dropped: global cap reached", ip)
             self.shutdown_request(request)   # full: drop instead of queueing
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            # Thread start failed; release the slot and per-IP counter.
+            self._slots.release()
+            with self._lock:
+                self._per_ip[ip] -= 1
+                if self._per_ip[ip] <= 0:
+                    del self._per_ip[ip]
+            self.shutdown_request(request)
+            raise
 
     def process_request_thread(self, request, client_address):
         try:
@@ -538,7 +503,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
-        if isinstance(exc, OSError):
+        if isinstance(exc, (ssl.SSLError, ConnectionError, socket.timeout)):
             log.info("Connection from %s dropped: %s", client_address[0], exc)
         else:
             super().handle_error(request, client_address)
