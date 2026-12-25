@@ -233,6 +233,12 @@ unblock() {
     echo "Unblocked: $target"
 }
 
+listsubscribers(){
+    load_env
+    local query="Select * FROM subscribers;"
+    _run_query "$query"
+}
+
 case "${1:-}" in
     start) start ;;
     stop) stop ;;
@@ -243,6 +249,7 @@ case "${1:-}" in
     deliverlog) deliverlog "${2:-}" "${3:-}" ;;
     securitylog) securitylog ;;
     unblock) unblock "${2:-}" ;;
+    listsubscribers) listsubscribers ;;
     *)
         echo "Usage: $0 {start|stop|restart|status|log|eventslog|deliverlog|securitylog|unblock <ip|cidr>}"
         echo "  start    - start app/server.py via Python (reads .env)"
