@@ -48,8 +48,10 @@ start() {
     fi
 
     mkdir -p "$LOG_DIR"
-    "$PYTHON" -u "$APP_DIR/server.py" >>"$LOG_FILE" 2>&1 &
+    # nohup: survive SSH session close by ignoring SIGHUP
+    nohup "$PYTHON" -u "$APP_DIR/server.py" >>"$LOG_FILE" 2>&1 &
     local pid=$!
+    disown "$pid"
     echo "$pid" >"$PID_FILE"
 
     for _ in $(seq 1 30); do
