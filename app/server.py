@@ -18,7 +18,7 @@ try:
 except ImportError:
     import pgshim  # noqa: F401  (psycopg2 fallback: provides psycopg module)
 
-from bot_worker import start_background_workers
+from bot_worker import start_background_workers, send_message, COMMANDS_HELP
 
 
 log = logging.getLogger("telegram-alerts")
@@ -428,6 +428,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(409, {"error": "already linked"})
                 return
             conn.commit()
+
+        try:
+            send_message(
+                chat_id,
+                "Congrats, TTRSS account is successfully linked!\n\n"
+                "Commands:\n" + COMMANDS_HELP,
+            )
+        except Exception:
+            log.exception("Failed to send link confirmation to %s", chat_id)
+
         self.respond(202, {"accepted": True})
 
     def _handle_labels_sync(self, payload):

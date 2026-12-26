@@ -85,8 +85,18 @@ def telegram(method, data, retry_count=0):
             result = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
+        if e.code == 429 and retry_count < TG_MAX_RETRIES:
+            retry_after = 10  # safe default if body is unparseable
+            try:
+                resp = json.loads(body)
+                retry_after = int(resp.get("parameters", {}).get("retry_after", retry_after))
+            except (json.JSONDecodeError, KeyError, ValueError):
+                pass
+            log.warning("Telegram %s HTTP 429, retrying in %ds (attempt %d/%d)",
+                        method, retry_after, retry_count + 1, TG_MAX_RETRIES)
+            time.sleep(retry_after)
+            return telegram(method, data, retry_count + 1)
         log.error("Telegram %s returned HTTP %d: %s", method, e.code, body[:500])
-        # Body is consumed above, so surface it in the raised error for callers.
         raise RuntimeError(f"Telegram {method} HTTP {e.code}: {body[:500]}") from e
     except (urllib.error.URLError, socket.error, ConnectionResetError, OSError) as e:
         if retry_count < TG_MAX_RETRIES:
@@ -223,6 +233,18 @@ LINK_REQUIRED_MSG = (
     "Please, link to bot from TTRSS settings first "
     "using your chat id."
 )
+
+COMMANDS_HELP = (
+    "/labels - available labels\n"
+    "/subscribe LABEL - subscribe to a label\n"
+    "/subscribe all - subscribe to all labels\n"
+    "/unsubscribe LABEL - unsubscribe from a label\n"
+    "/unsubscribe all - unsubscribe from all labels\n"
+    "/subscriptions - show your subscriptions\n"
+    "/unlink - unlink this chat from your TTRSS account\n"
+    "/test - send a test message"
+)
+
 UNLINK_PENDING = {}  # subscriber_id -> chat_id
 
 
@@ -749,12 +771,14 @@ def worker_loop():
             worked = deliver_one() or worked
 
             if worked:
-                # "In a single chat, avoid sending more than one message per second.
-                # We may allow short bursts that go over this limit, but eventually
-                # you'll begin receiving 429 errors." — Telegram Bot FAQ
+                # Telegram: 1 msg/sec per chat. Random 2-10s gap keeps well
+                # under that while spreading sends so a backlogged queue
+                # doesn't burst into a 429 storm.
+                import random
+                delay = random.uniform(2.0, 10.0)
                 elapsed = time.monotonic() - last_sent
-                if elapsed < 1.0:
-                    time.sleep(1.0 - elapsed)
+                if elapsed < delay:
+                    time.sleep(delay - elapsed)
                 last_sent = time.monotonic()
             else:
                 time.sleep(2)
