@@ -18,7 +18,7 @@ try:
 except ImportError:
     import pgshim  # noqa: F401  (psycopg2 fallback: provides psycopg module)
 
-from bot_worker import start_background_workers
+from bot_worker import start_background_workers, send_message, COMMANDS_HELP
 
 
 log = logging.getLogger("telegram-alerts")
@@ -318,6 +318,10 @@ class Handler(BaseHTTPRequestHandler):
 
         event_type = payload.get("event")
 
+        if event_type == "link":
+            self._handle_link(payload)
+            return
+
         if event_type == "labels_sync":
             self._handle_labels_sync(payload)
             return
@@ -359,6 +363,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("event has no valid labels")
 
             with dbmod.connect(DATABASE_URL) as conn:
+                sub = conn.execute(
+                    "SELECT 1 FROM subscribers WHERE owner_uid = %s LIMIT 1", (owner_uid,)).fetchone()
+                if not sub:
+                    self.respond(404, {"error": "not found"})
+                    return
                 conn.execute(
                     """
                     INSERT INTO event_queue
@@ -386,6 +395,51 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("Event storage failed: %s", exc)
             self.respond(500, {"error": "event storage failed"})
 
+    def _handle_link(self, payload):
+        if not isinstance(payload, dict):
+            self.respond(400, {"error": "payload must be a JSON object"})
+            return
+        if "chat_id" not in payload or "owner_uid" not in payload:
+            self.respond(400, {"error": "link requires chat_id and owner_uid"})
+            return
+        try:
+            chat_id = int(payload["chat_id"])
+            owner_uid = int(payload["owner_uid"])
+        except (TypeError, ValueError):
+            self.respond(400, {"error": "chat_id and owner_uid must be integers"})
+            return
+
+        with dbmod.connect(DATABASE_URL) as conn:
+            row = conn.execute(
+                "SELECT owner_uid FROM subscribers WHERE chat_id = %s AND active",
+                (chat_id,),
+            ).fetchone()
+            if not row:
+                self.respond(404, {"error": "not found"})
+                return
+            if row[0] is not None:
+                self.respond(409, {"error": "already linked"})
+                return
+            cur = conn.execute(
+                "UPDATE subscribers SET owner_uid = %s WHERE chat_id = %s AND owner_uid IS NULL",
+                (owner_uid, chat_id),
+            )
+            if cur.rowcount == 0:
+                self.respond(409, {"error": "already linked"})
+                return
+            conn.commit()
+
+        try:
+            send_message(
+                chat_id,
+                "Congrats, TTRSS account is successfully linked!\n\n"
+                "Commands:\n" + COMMANDS_HELP,
+            )
+        except Exception:
+            log.exception("Failed to send link confirmation to %s", chat_id)
+
+        self.respond(202, {"accepted": True})
+
     def _handle_labels_sync(self, payload):
         """Handle labels_sync event directly — no queue."""
         if "owner_uid" not in payload:
@@ -402,6 +456,11 @@ class Handler(BaseHTTPRequestHandler):
             owner_uid = int(payload["owner_uid"])
             import re
             with dbmod.connect(DATABASE_URL) as conn:
+                sub = conn.execute(
+                    "SELECT 1 FROM subscribers WHERE owner_uid = %s LIMIT 1", (owner_uid,)).fetchone()
+                if not sub:
+                    self.respond(404, {"error": "not found"})
+                    return
                 conn.execute("DELETE FROM cached_labels WHERE owner_uid = %s", (owner_uid,))
                 for item in available_labels:
                     item = str(item).strip()

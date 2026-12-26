@@ -5,7 +5,7 @@ Each statement is a separate string so it can be executed individually
 """
 import logging
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_POSTGRES = [
     """
@@ -55,29 +55,28 @@ SCHEMA_POSTGRES = [
         username TEXT,
         first_name TEXT,
         active BOOLEAN NOT NULL DEFAULT TRUE,
+        owner_uid INTEGER NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS subscriptions (
         subscriber_id BIGINT NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,
-        owner_uid INTEGER NOT NULL,
         label TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        PRIMARY KEY (subscriber_id, owner_uid, label)
+        PRIMARY KEY (subscriber_id, label)
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS deliveries (
         id BIGSERIAL PRIMARY KEY,
         subscriber_id BIGINT NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,
-        owner_uid INTEGER NOT NULL,
         article_key TEXT NOT NULL,
-        labels TEXT NOT NULL,
+        labels TEXT[] NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         sent_at TIMESTAMPTZ,
-        UNIQUE (subscriber_id, owner_uid, article_key)
+        UNIQUE (subscriber_id, article_key)
     )
     """,
 ]
@@ -130,29 +129,28 @@ SCHEMA_MYSQL = [
         username TEXT,
         first_name TEXT,
         active BOOLEAN NOT NULL DEFAULT TRUE,
+        owner_uid INT NULL,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS subscriptions (
         subscriber_id BIGINT NOT NULL,
-        owner_uid INTEGER NOT NULL,
         label VARCHAR(255) NOT NULL,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        PRIMARY KEY (subscriber_id, owner_uid, label)
+        PRIMARY KEY (subscriber_id, label)
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS deliveries (
         id BIGINT PRIMARY KEY AUTO_INCREMENT,
         subscriber_id BIGINT NOT NULL,
-        owner_uid INTEGER NOT NULL,
         article_key VARCHAR(255) NOT NULL,
         labels TEXT NOT NULL,
         status VARCHAR(32) NOT NULL DEFAULT 'pending',
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         sent_at TIMESTAMP NULL,
-        UNIQUE (subscriber_id, owner_uid, article_key)
+        UNIQUE (subscriber_id, article_key)
     )
     """,
 ]
@@ -289,6 +287,58 @@ def migrate_schema(conn, driver):
         else:
             conn.execute("ALTER TABLE cached_labels ADD COLUMN bg_color VARCHAR(15) NOT NULL DEFAULT ''")
         log.info("Added cached_labels.bg_color")
+
+    # --- migration v3: bind subscriber to owner via owner_uid on subscribers;
+    #     drop owner_uid from subscriptions and deliveries; ensure labels is text[] in postgres
+    cols = _existing_columns(conn, driver, 'subscribers')
+    if 'owner_uid' not in cols:
+        if driver == 'postgres':
+            conn.execute("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS owner_uid INTEGER")
+        else:
+            conn.execute("ALTER TABLE subscribers ADD COLUMN owner_uid INT NULL")
+        log.info("Added subscribers.owner_uid")
+
+    # subscriptions: drop owner_uid, change PK
+    cols = _existing_columns(conn, driver, 'subscriptions')
+    if 'owner_uid' in cols:
+        if driver == 'postgres':
+            conn.execute("ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_pkey")
+            conn.execute("ALTER TABLE subscriptions DROP COLUMN owner_uid")
+            conn.execute("ALTER TABLE subscriptions ADD PRIMARY KEY (subscriber_id, label)")
+        else:
+            conn.execute("ALTER TABLE subscriptions DROP PRIMARY KEY")
+            conn.execute("ALTER TABLE subscriptions DROP COLUMN owner_uid")
+            conn.execute("ALTER TABLE subscriptions ADD PRIMARY KEY (subscriber_id, label)")
+        log.info("Migrated subscriptions PK")
+
+    # deliveries: drop owner_uid, change unique; fix labels column type in postgres
+    cols = _existing_columns(conn, driver, 'deliveries')
+    if 'owner_uid' in cols:
+        if driver == 'postgres':
+            conn.execute("ALTER TABLE deliveries DROP CONSTRAINT IF EXISTS deliveries_subscriber_id_owner_uid_article_key_key")
+            conn.execute("ALTER TABLE deliveries DROP COLUMN owner_uid")
+            conn.execute("ALTER TABLE deliveries ADD UNIQUE (subscriber_id, article_key)")
+        else:
+            rows = conn.execute(
+                "SELECT DISTINCT index_name FROM information_schema.statistics "
+                "WHERE table_schema=DATABASE() AND table_name='deliveries' "
+                "AND non_unique=0 AND column_name='owner_uid'"
+            ).fetchall()
+            for (idx_name,) in rows:
+                if idx_name.upper() != 'PRIMARY':
+                    conn.execute("ALTER TABLE deliveries DROP INDEX `%s`" % idx_name)
+            conn.execute("ALTER TABLE deliveries DROP COLUMN owner_uid")
+            conn.execute("ALTER TABLE deliveries ADD UNIQUE (subscriber_id, article_key)")
+        log.info("Migrated deliveries unique")
+
+    if driver == 'postgres' and 'labels' in cols:
+        col_type = conn.execute(
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_name='deliveries' AND column_name='labels'"
+        ).fetchone()
+        if col_type and col_type[0] != 'ARRAY':
+            conn.execute("ALTER TABLE deliveries ALTER COLUMN labels TYPE TEXT[]")
+            log.info("Fixed deliveries.labels to TEXT[]")
 
     conn.execute(
         ("INSERT INTO schema_version (version) VALUES (%s) ON CONFLICT (version) DO NOTHING"

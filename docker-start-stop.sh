@@ -98,6 +98,46 @@ deliverlog() {
 
     docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin -c "$query"
 }
+
+listsubscribers(){
+    local query="Select * FROM subscribers;"
+    docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin -c "$query"
+    #docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin -c "update subscribers set owner_uid=NULL;"
+}
+
+securitylog() {
+    local query="SELECT ip, failed_attempts, blocked_until FROM blocked_ips ORDER BY failed_attempts DESC, ip;"
+    docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin -c  "$query"
+}
+
+unblock() {
+    local target="$1"
+    if [[ -z "$target" ]]; then
+        echo "Usage: $0 unblock <ip or cidr>" >&2
+        exit 1
+    fi
+    
+    local query
+    if [[ "$target" == */* ]]; then
+        # CIDR: unblock all IPs in range
+        query="DELETE FROM blocked_ips WHERE ip >> inet_aton(split_part('${target}', '/', 1))::bit(32)::int
+               AND ip << inet_aton(split_part('${target}', '/', 1))::bit(32)::int
+               AND split_part(ip, '/', 1)::int BETWEEN
+                   (split_part('${target}', '/', 1)::int) << (32 - split_part('${target}', '/', 2))
+                   AND ((split_part('${target}', '/', 1)::int) >> (32 - split_part('${target}', '/', 2))) << (32 - split_part('${target}', '/', 2))
+               AND ((split_part('${target}', '/', 1)::int) >> (32 - split_part('${target}', '/', 2))) << (32 - split_part('${target}', '/', 2)) + ((1 << split_part('${target}', '/', 2)) - 1) <=
+                   (split_part(ip, '/', 1)::int);"
+        # Fallback: simpler path for Postgres inet CIDR, MariaDB needs manual
+        # For reliability, unblock by explicit list is not portable; just delete exact IP.
+        echo "CIDR targets need exact IPs; use unblock <ip> per address." >&2
+        exit 1
+    fi
+    # Exact IP: delete the row (unblock)
+    query="DELETE FROM blocked_ips WHERE ip = '${target}';"
+    docker exec -it ttrss-db psql -U telegram_alerts -d telegram_alerts_plugin -c  "$query"
+    echo "Unblocked: $target"
+}
+
 run_tests() {
     docker run --rm \
         -e DATABASE_URL=postgresql://test/test \
@@ -117,6 +157,9 @@ case "${1:-}" in
     stop) stop ;;
     eventslog) eventslog "${2:-}" "${3:-}" ;;
     deliverlog) deliverlog "${2:-}" "${3:-}" ;;
+    listsubscribers) listsubscribers ;;
+    securitylog) securitylog ;;
+    unblock) unblock "${2:-}";;
     tests) run_tests ;;
     smoke) run_smoke ;;
     restart)
