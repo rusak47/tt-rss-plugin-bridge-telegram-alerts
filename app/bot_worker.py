@@ -292,40 +292,50 @@ def handle_message(message):
         for k in [k for k, v in UNLINK_PENDING.items() if v == chat_id]:
             del UNLINK_PENDING[k]
 
-        with dbmod.connect(DATABASE_URL) as conn:
-            if conn._driver == "postgres":
-                conn.execute("""
-                    INSERT INTO subscribers (chat_id, username, first_name, active)
-                    VALUES (%s, %s, %s, TRUE)
-                    ON CONFLICT (chat_id) DO UPDATE SET
-                        username = EXCLUDED.username,
-                        first_name = EXCLUDED.first_name,
-                        active = TRUE
-                """, (
-                    chat_id,
-                    sender.get("username"),
-                    sender.get("first_name"),
-                ))
-            else:
-                conn.execute("""
-                    INSERT INTO subscribers (chat_id, username, first_name, active)
-                    VALUES (%s, %s, %s, TRUE)
-                    ON DUPLICATE KEY UPDATE
-                        username = VALUES(username),
-                        first_name = VALUES(first_name),
-                        active = TRUE
-                """, (
-                    chat_id,
-                    sender.get("username"),
-                    sender.get("first_name"),
-                ))
+        subscriber = get_subscriber(chat_id)
+        if not subscriber:
+            with dbmod.connect(DATABASE_URL) as conn:
+                if conn._driver == "postgres":
+                    conn.execute("""
+                        INSERT INTO subscribers (chat_id, username, first_name, active)
+                        VALUES (%s, %s, %s, TRUE)
+                        ON CONFLICT (chat_id) DO UPDATE SET
+                            username = EXCLUDED.username,
+                            first_name = EXCLUDED.first_name,
+                            active = TRUE
+                    """, (
+                        chat_id,
+                        sender.get("username"),
+                        sender.get("first_name"),
+                    ))
+                else:
+                    conn.execute("""
+                        INSERT INTO subscribers (chat_id, username, first_name, active)
+                        VALUES (%s, %s, %s, TRUE)
+                        ON DUPLICATE KEY UPDATE
+                            username = VALUES(username),
+                            first_name = VALUES(first_name),
+                            active = TRUE
+                    """, (
+                        chat_id,
+                        sender.get("username"),
+                        sender.get("first_name"),
+                    ))
+            subscriber = get_subscriber(chat_id)
 
+        owner_uid = get_bound_owner(subscriber[0]) if subscriber else None
         first_name = sender.get("first_name") or sender.get("username") or "there"
-        send_message(
-            chat_id,
-            "Hi, %s! You're registered for TTRSS notifications.\n\n"
-            % first_name + link_required_msg(chat_id),
-        )
+
+        if owner_uid is not None:
+            send_message(
+                chat_id,
+                "Hi, %s! You're already linked to TTRSS.\n\n%s" % (first_name, COMMANDS_HELP),
+            )
+        else:
+            send_message(
+                chat_id,
+                "Hi, %s! You're registered for TTRSS notifications.\n\n%s" % (first_name, link_required_msg(chat_id)),
+            )
         return
 
     subscriber = get_subscriber(chat_id)
