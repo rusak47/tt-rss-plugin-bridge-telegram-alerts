@@ -14,7 +14,7 @@ Event processing flow
 2. ``process_one_event`` claims the oldest ``pending`` event with
    ``FOR UPDATE SKIP LOCKED``. For each matching subscriber a row is
    inserted into ``deliveries`` (status: ``pending``) keyed by
-   ``(subscriber_id, owner_uid, article_key)`` — duplicates are skipped
+   ``(subscriber_id, article_key)`` — duplicates are skipped
    via ``ON CONFLICT DO NOTHING``.
 3. The event row is moved to ``processed`` status.
 
@@ -56,7 +56,6 @@ log = logging.getLogger("telegram-alerts")
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-OWNER_UID = int(os.getenv("TTRSS_OWNER_UID", "1"))
 
 BOT_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -211,6 +210,45 @@ def get_subscriber(chat_id):
         ).fetchone()
 
 
+def get_bound_owner(subscriber_id):
+    with dbmod.connect(DATABASE_URL) as conn:
+        row = conn.execute(
+            "SELECT owner_uid FROM subscribers WHERE id = %s",
+            (subscriber_id,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+LINK_REQUIRED_MSG = (
+    "Please, link to bot from TTRSS settings first "
+    "using your chat id."
+)
+UNLINK_PENDING = {}  # subscriber_id -> chat_id
+
+
+def handle_unlink_confirmation(message, subscriber_id):
+    chat_id = message.get("chat", {}).get("id")
+    text = (message.get("text") or "").strip().lower()
+
+    if text == "yes":
+        UNLINK_PENDING.pop(subscriber_id, None)
+        owner_uid = get_bound_owner(subscriber_id)
+        with dbmod.connect(DATABASE_URL) as conn:
+            conn.execute("DELETE FROM subscribers WHERE id = %s", (subscriber_id,))
+            if owner_uid is not None:
+                conn.execute("DELETE FROM cached_labels WHERE owner_uid = %s", (owner_uid,))
+            conn.commit()
+        send_message(chat_id, "Unlinked. All your data has been removed. Send /start to register again.")
+        return
+
+    if text == "no":
+        UNLINK_PENDING.pop(subscriber_id, None)
+        send_message(chat_id, "Unlink cancelled.")
+        return
+
+    send_message(chat_id, "Please reply 'yes' to confirm unlink or 'no' to cancel.")
+
+
 def handle_message(message):
     chat = message.get("chat", {})
     sender = message.get("from", {})
@@ -228,6 +266,9 @@ def handle_message(message):
     argument = parts[1].strip() if len(parts) > 1 else ""
 
     if command == "/start":
+        for k in [k for k, v in UNLINK_PENDING.items() if v == chat_id]:
+            del UNLINK_PENDING[k]
+
         with dbmod.connect(DATABASE_URL) as conn:
             if conn._driver == "postgres":
                 conn.execute("""
@@ -256,17 +297,12 @@ def handle_message(message):
                     sender.get("first_name"),
                 ))
 
+        first_name = sender.get("first_name") or sender.get("username") or "there"
         send_message(
             chat_id,
-            "You're registered for TTRSS notifications.\n\n"
-            "Commands:\n"
-            "/labels - available labels\n"
-            "/subscribe LABEL - subscribe to a label\n"
-            "/subscribe all - subscribe to all labels\n"
-            "/unsubscribe LABEL - unsubscribe from a label\n"
-            "/unsubscribe all - unsubscribe from all labels\n"
-            "/subscriptions - show your subscriptions\n"
-            "/test - send a test message",
+            "Hi, %s! You're registered for TTRSS notifications.\n\n"
+            "Please, link to bot from TTRSS settings first using your chat id: %s."
+            % (first_name, chat_id),
         )
         return
 
@@ -277,9 +313,32 @@ def handle_message(message):
 
     subscriber_id = subscriber[0]
 
+    if subscriber_id in UNLINK_PENDING and UNLINK_PENDING[subscriber_id] == chat_id:
+        handle_unlink_confirmation(message, subscriber_id)
+        return
+
+    if command == "/unlink":
+        owner_uid = get_bound_owner(subscriber_id)
+        if owner_uid is None:
+            send_message(chat_id, LINK_REQUIRED_MSG)
+            return
+        UNLINK_PENDING[subscriber_id] = chat_id
+        send_message(
+            chat_id,
+            "WARNING: All your linked data will be wiped "
+            "(subscriptions, deliveries, label bindings, owner link).\n"
+            "Are you sure? Reply with 'yes' to confirm or 'no' to cancel.",
+        )
+        return
+
     if command == "/labels":
+        owner_uid = get_bound_owner(subscriber_id)
+        if owner_uid is None:
+            send_message(chat_id, LINK_REQUIRED_MSG)
+            return
+
         with dbmod.connect(DATABASE_URL) as conn:
-            rows = get_distinct_labels(conn, OWNER_UID)
+            rows = get_distinct_labels(conn, owner_uid)
 
         if not rows:
             send_message(chat_id, "No labels have arrived from TTRSS yet.")
@@ -291,23 +350,28 @@ def handle_message(message):
         return
 
     if command in ("/subscribe", "/unsubscribe"):
+        owner_uid = get_bound_owner(subscriber_id)
+        if owner_uid is None:
+            send_message(chat_id, LINK_REQUIRED_MSG)
+            return
+
         if argument.lower() == "all":
             if command == "/subscribe":
                 with dbmod.connect(DATABASE_URL) as conn:
-                    rows = get_distinct_labels(conn, OWNER_UID)
+                    rows = get_distinct_labels(conn, owner_uid)
                     labels = [row[0] for row in rows]
                     for lbl in labels:
                         if conn._driver == "postgres":
                             conn.execute("""
-                                INSERT INTO subscriptions (subscriber_id, owner_uid, label)
-                                VALUES (%s, %s, %s)
+                                INSERT INTO subscriptions (subscriber_id, label)
+                                VALUES (%s, %s)
                                 ON CONFLICT DO NOTHING
-                            """, (subscriber_id, OWNER_UID, lbl))
+                            """, (subscriber_id, lbl))
                         else:
                             conn.execute("""
-                                INSERT IGNORE INTO subscriptions (subscriber_id, owner_uid, label)
-                                VALUES (%s, %s, %s)
-                            """, (subscriber_id, OWNER_UID, lbl))
+                                INSERT IGNORE INTO subscriptions (subscriber_id, label)
+                                VALUES (%s, %s)
+                            """, (subscriber_id, lbl))
 
                 send_message(
                     chat_id,
@@ -319,8 +383,8 @@ def handle_message(message):
                 with dbmod.connect(DATABASE_URL) as conn:
                     result = conn.execute("""
                         DELETE FROM subscriptions
-                        WHERE subscriber_id = %s AND owner_uid = %s
-                    """, (subscriber_id, OWNER_UID))
+                        WHERE subscriber_id = %s
+                    """, (subscriber_id,))
                     count = result.rowcount
 
                 send_message(
@@ -335,7 +399,7 @@ def handle_message(message):
             return
 
         with dbmod.connect(DATABASE_URL) as conn:
-            exists = get_distinct_labels(conn, OWNER_UID)
+            exists = get_distinct_labels(conn, owner_uid)
             exists = any(row[0] == argument for row in exists)
 
         if not exists:
@@ -350,23 +414,22 @@ def handle_message(message):
             if command == "/subscribe":
                 if conn._driver == "postgres":
                     conn.execute("""
-                        INSERT INTO subscriptions (subscriber_id, owner_uid, label)
-                        VALUES (%s, %s, %s)
+                        INSERT INTO subscriptions (subscriber_id, label)
+                        VALUES (%s, %s)
                         ON CONFLICT DO NOTHING
-                    """, (subscriber_id, OWNER_UID, argument))
+                    """, (subscriber_id, argument))
                 else:
                     conn.execute("""
-                        INSERT IGNORE INTO subscriptions (subscriber_id, owner_uid, label)
-                        VALUES (%s, %s, %s)
-                    """, (subscriber_id, OWNER_UID, argument))
+                        INSERT IGNORE INTO subscriptions (subscriber_id, label)
+                        VALUES (%s, %s)
+                    """, (subscriber_id, argument))
                 response = f"Subscribed to: {argument}"
             else:
                 cur = conn.execute("""
                     DELETE FROM subscriptions
                     WHERE subscriber_id = %s
-                      AND owner_uid = %s
                       AND label = %s
-                """, (subscriber_id, OWNER_UID, argument))
+                """, (subscriber_id, argument))
                 response = (
                     f"Unsubscribed from: {argument}"
                     if cur.rowcount
@@ -381,9 +444,9 @@ def handle_message(message):
             rows = conn.execute("""
                 SELECT label
                 FROM subscriptions
-                WHERE subscriber_id = %s AND owner_uid = %s
+                WHERE subscriber_id = %s
                 ORDER BY label
-            """, (subscriber_id, OWNER_UID)).fetchall()
+            """, (subscriber_id,)).fetchall()
 
         send_message(
             chat_id,
@@ -508,7 +571,7 @@ def process_one_event():
                     FROM subscribers s
                     JOIN subscriptions sub ON sub.subscriber_id = s.id
                     WHERE s.active
-                      AND sub.owner_uid = %s
+                      AND s.owner_uid = %s
                       AND sub.label = ANY(%s)
                     GROUP BY s.id
                 """, (owner_uid, labels)).fetchall()
@@ -518,7 +581,7 @@ def process_one_event():
                     FROM subscribers s
                     JOIN subscriptions sub ON sub.subscriber_id = s.id
                     WHERE s.active
-                      AND sub.owner_uid = %s
+                      AND s.owner_uid = %s
                       AND sub.label IN ({})
                     GROUP BY s.id
                 """.format(",".join(["%s"] * len(labels))),
@@ -532,31 +595,29 @@ def process_one_event():
                 if conn._driver == 'postgres':
                     conn.execute("""
                         INSERT INTO deliveries
-                            (subscriber_id, owner_uid, article_key,
+                            (subscriber_id, article_key,
                              labels, payload)
-                        VALUES (%s, %s, %s, %s, %s)
-                        ON CONFLICT (subscriber_id, owner_uid, article_key)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (subscriber_id, article_key)
                         DO NOTHING
                     """, (
                         subscriber_id,
-                        owner_uid,
                         article_key,
-                        json.dumps(matching_labels),
+                        matching_labels,
                         dbmod.json_param(payload, conn._driver),
                     ))
                 else:
                     conn.execute("""
                         INSERT INTO deliveries
-                            (subscriber_id, owner_uid, article_key,
+                            (subscriber_id, article_key,
                              labels, payload)
-                        VALUES (%s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s)
                         ON DUPLICATE KEY UPDATE
                             labels = VALUES(labels)
                     """, (
                         subscriber_id,
-                        owner_uid,
                         article_key,
-                        json.dumps(matching_labels),
+                        dbmod.json_param(matching_labels, conn._driver),
                         json.dumps(payload),
                     ))
 

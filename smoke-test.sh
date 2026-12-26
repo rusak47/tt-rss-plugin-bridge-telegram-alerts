@@ -82,6 +82,30 @@ smoke_run_driver() {
     smoke_wait_healthy "$SMOKE_APP" || smoke_fail "app did not become healthy (${driver})"
     echo "  health: OK"
 
+    # Seed subscriber without owner_uid, then link it to owner_uid=1,
+    # per task #119: owner_uid is set via link event (new subscriptions shape).
+    echo "  seeding subscriber..."
+    if [ "$driver" = "mariadb" ]; then
+        docker exec "$SMOKE_MDB" mariadb -uta_smoke -pta_smoke ta_smoke \
+            -e "INSERT INTO subscribers (chat_id, username, first_name, active) VALUES (99999, 'smoketest', 'Smoke Test', TRUE);" \
+            -e "INSERT IGNORE INTO subscriptions (subscriber_id, label) SELECT id, 'smokelabel' FROM subscribers WHERE chat_id = 99999;"
+    else
+        docker exec "$SMOKE_PG" psql -U smoke -d ta_smoke -c \
+            "INSERT INTO subscribers (chat_id, username, first_name, active) VALUES (99999, 'smoketest', 'Smoke Test', TRUE);" \
+            -c "INSERT INTO subscriptions (subscriber_id, label) SELECT id, 'smokelabel' FROM subscribers WHERE chat_id = 99999 ON CONFLICT DO NOTHING;"
+    fi
+
+    # Link the subscriber to owner_uid=1 via POST link event → 202 accepted.
+    echo "  linking subscriber to owner_uid=1..."
+    link_resp=$(curl -s -X POST "http://127.0.0.1:${SMOKE_PORT}/events" \
+        -H "Authorization: Bearer ${SMOKE_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d '{"event":"link","chat_id":99999,"owner_uid":1}')
+    echo "$link_resp" | grep -q '"accepted": *true' || smoke_fail "link event rejected (${driver})"
+    echo "  link event: OK (202)"
+
+    # POST initial event for linked owner → event stored and processed.
+    echo "  POST initial event for linked owner..."
     local resp
     resp=$(curl -s -X POST "http://127.0.0.1:${SMOKE_PORT}/events" \
         -H "Authorization: Bearer ${SMOKE_TOKEN}" \
@@ -159,19 +183,8 @@ smoke_run_driver() {
             -c "DELETE FROM blocked_ips;"
     fi
 
-    # Seed subscriber/subscription, post event, verify delivery row.
-    echo "  seeding subscriber/subscription..."
-    if [ "$driver" = "mariadb" ]; then
-        docker exec "$SMOKE_MDB" mariadb -uta_smoke -pta_smoke ta_smoke \
-            -e "INSERT INTO subscribers (chat_id, username, first_name, active) VALUES (99999, 'smoketest', 'Smoke Test', TRUE);" \
-            -e "INSERT IGNORE INTO subscriptions (subscriber_id, owner_uid, label) SELECT id, 1, 'smokelabel' FROM subscribers WHERE chat_id = 99999;"
-    else
-        docker exec "$SMOKE_PG" psql -U smoke -d ta_smoke -c \
-            "INSERT INTO subscribers (chat_id, username, first_name, active) VALUES (99999, 'smoketest', 'Smoke Test', TRUE);" \
-            -c "INSERT INTO subscriptions (subscriber_id, owner_uid, label) SELECT id, 1, 'smokelabel' FROM subscribers WHERE chat_id = 99999 ON CONFLICT DO NOTHING;"
-    fi
-
-    # Post event with same label (from non-blocked test IP).
+    # Post event for linked owner → delivery row created.
+    echo "  posting article event for linked owner..."
     curl -s -X POST "http://127.0.0.1:${SMOKE_PORT}/events" \
         -H "Authorization: Bearer ${SMOKE_TOKEN}" \
         -H "Content-Type: application/json" \
@@ -206,6 +219,29 @@ smoke_run_driver() {
         echo "$dstate" | grep -q 'pending' || smoke_fail "delivery should be pending (Postgres: ${dstate})"
         echo "  delivery backoff: OK (pending, attempts incremented)"
     fi
+
+    # Event delivery only for linked owner: subscriber 99999 bound to owner_uid=1.
+    if [ "$driver" = "mariadb" ]; then
+        local dlinked
+        dlinked=$(docker exec "$SMOKE_MDB" mariadb -uta_smoke -pta_smoke ta_smoke -N -B \
+            -e "SELECT COUNT(*) FROM deliveries d JOIN subscribers s ON s.id = d.subscriber_id WHERE d.article_key='smoke-key-2' AND s.owner_uid = 1")
+        [ "$dlinked" = "1" ] || smoke_fail "delivery not created for linked owner (MariaDB: ${dlinked})"
+    else
+        local dlinked
+        dlinked=$(docker exec "$SMOKE_PG" psql -U smoke -d ta_smoke -t -A -c \
+            "SELECT COUNT(*) FROM deliveries d JOIN subscribers s ON s.id = d.subscriber_id WHERE d.article_key='smoke-key-2' AND s.owner_uid = 1")
+        [ "$dlinked" = "1" ] || smoke_fail "delivery not created for linked owner (Postgres: ${dlinked})"
+    fi
+    echo "  delivery for linked owner: OK"
+
+    # Event for unknown/unlinked owner must be rejected with 404.
+    echo "  posting event for unlinked owner_uid=42..."
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${SMOKE_PORT}/events" \
+        -H "Authorization: Bearer ${SMOKE_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d '{"event":"article_labels_matched","owner_uid":42,"feed_id":11,"article":{"guid_hashed":"smoke-key-3","title":"Unlinked Article"},"labels":["smokelabel"]}')
+    [ "$code" = "404" ] || smoke_fail "expected 404 for unlinked owner on ${driver}, got ${code}"
+    echo "  unlinked owner rejection: OK (404)"
 
     # Duplicate article_key -> dedupe.
     echo "  posting duplicate article_key..."
@@ -246,6 +282,10 @@ bot_worker.handle_message({"chat": {"id": 55555, "type": "private"},
                            "from": {"username": "subcmd", "first_name": "Sub"},
                            "text": "/start"})
 assert any("registered" in t for _, t in sent), "no /start confirmation: %r" % sent
+
+# /subscribe now requires the chat to be linked to an owner (owner_uid set).
+with bot_worker.dbmod.connect(bot_worker.DATABASE_URL) as conn:
+    conn.execute("UPDATE subscribers SET owner_uid = 1 WHERE chat_id = 55555")
 
 # Subscribe to a label seen in event_queue.
 bot_worker.handle_message({"chat": {"id": 55555, "type": "private"},
