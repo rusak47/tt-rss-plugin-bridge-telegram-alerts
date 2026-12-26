@@ -229,10 +229,11 @@ def get_bound_owner(subscriber_id):
     return row[0] if row else None
 
 
-LINK_REQUIRED_MSG = (
-    "Please, link to bot from TTRSS settings first "
-    "using your chat id."
-)
+def link_required_msg(chat_id):
+    return (
+        "Please, link to bot from TTRSS settings first "
+        "using your chat id: %s." % chat_id
+    )
 
 COMMANDS_HELP = (
     "/labels - available labels\n"
@@ -323,8 +324,7 @@ def handle_message(message):
         send_message(
             chat_id,
             "Hi, %s! You're registered for TTRSS notifications.\n\n"
-            "Please, link to bot from TTRSS settings first using your chat id: %s."
-            % (first_name, chat_id),
+            % first_name + link_required_msg(chat_id),
         )
         return
 
@@ -342,7 +342,7 @@ def handle_message(message):
     if command == "/unlink":
         owner_uid = get_bound_owner(subscriber_id)
         if owner_uid is None:
-            send_message(chat_id, LINK_REQUIRED_MSG)
+            send_message(chat_id, link_required_msg(chat_id))
             return
         UNLINK_PENDING[subscriber_id] = chat_id
         send_message(
@@ -356,7 +356,7 @@ def handle_message(message):
     if command == "/labels":
         owner_uid = get_bound_owner(subscriber_id)
         if owner_uid is None:
-            send_message(chat_id, LINK_REQUIRED_MSG)
+            send_message(chat_id, link_required_msg(chat_id))
             return
 
         with dbmod.connect(DATABASE_URL) as conn:
@@ -374,7 +374,7 @@ def handle_message(message):
     if command in ("/subscribe", "/unsubscribe"):
         owner_uid = get_bound_owner(subscriber_id)
         if owner_uid is None:
-            send_message(chat_id, LINK_REQUIRED_MSG)
+            send_message(chat_id, link_required_msg(chat_id))
             return
 
         if argument.lower() == "all":
@@ -462,6 +462,10 @@ def handle_message(message):
         return
 
     if command == "/subscriptions" or command == "/me":
+        owner_uid = get_bound_owner(subscriber_id)
+        if owner_uid is None:
+            send_message(chat_id, link_required_msg(chat_id))
+            return
         with dbmod.connect(DATABASE_URL) as conn:
             rows = conn.execute("""
                 SELECT label
